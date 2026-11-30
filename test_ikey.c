@@ -11,6 +11,7 @@
 #include "ikey.h"
 #include "ihash.h"
 #include "ikey_tan.h"
+#include "ikey_pq.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -639,10 +640,96 @@ static void test_ihash_sponge(void)
     }
 }
 
+/*
+ * 10. Test Post-Quantum Hybrid (--pq / --lattice) 1 MB Key Encapsulation
+ */
+static void test_pq_hybrid_1mb_kem(void)
+{
+    const size_t MB_LEN = 1048576u;
+    const uint8_t recip_seed[]  = "PQ-Hybrid-Recipient-Seed-2026";
+    const uint8_t ephem_seed1[] = "PQ-Hybrid-Ephem-Seed-001";
+    const uint8_t ephem_seed2[] = "PQ-Hybrid-Ephem-Seed-002";
+
+    uint8_t *priv_pq    = (uint8_t *)malloc(IKEY_PQ_PRIVKEY_BYTES);
+    uint8_t *pub_pq     = (uint8_t *)malloc(IKEY_PQ_PUBKEY_BYTES);
+    uint8_t *orig_1mb   = (uint8_t *)malloc(MB_LEN);
+    uint8_t *sealed_a   = (uint8_t *)malloc(MB_LEN + IKEY_PQ_SEAL_OVERHEAD);
+    uint8_t *sealed_b   = (uint8_t *)malloc(MB_LEN + IKEY_PQ_SEAL_OVERHEAD);
+    uint8_t *opened_1mb = (uint8_t *)malloc(MB_LEN);
+    size_t i;
+
+    printf("[10/10] Testing Post-Quantum Hybrid (--pq/--lattice) 1 MB Key Transport...\n");
+    CHECK(priv_pq && pub_pq && orig_1mb && sealed_a && sealed_b && opened_1mb,
+          "Allocate PQ Hybrid 1 MB buffers");
+    if (!priv_pq || !pub_pq || !orig_1mb || !sealed_a || !sealed_b || !opened_1mb) {
+        free(priv_pq); free(pub_pq); free(orig_1mb);
+        free(sealed_a); free(sealed_b); free(opened_1mb);
+        return;
+    }
+
+    for (i = 0u; i < MB_LEN; ++i) {
+        orig_1mb[i] = (uint8_t)((i * 157u + (i >> 9) * 43u + 0x3Cu) & 0xFFu);
+    }
+
+    ikey_pq_keygen_from_seed(recip_seed, sizeof(recip_seed) - 1u, priv_pq, pub_pq);
+
+    CHECK(ikey_pq_seal_key(pub_pq, ephem_seed1, sizeof(ephem_seed1) - 1u,
+                           orig_1mb, MB_LEN, sealed_a) == 0,
+          "PQ Hybrid seal (nonce 1) of 1 MB key failed");
+    CHECK(ikey_pq_seal_key(pub_pq, ephem_seed2, sizeof(ephem_seed2) - 1u,
+                           orig_1mb, MB_LEN, sealed_b) == 0,
+          "PQ Hybrid seal (nonce 2) of 1 MB key failed");
+
+    /* Distinct ephemeral seeds must randomize wire ciphertext */
+    {
+        uint32_t dist = hamming_distance(sealed_a, sealed_b, 4096u);
+        CHECK(dist >= 15000u && dist <= 17768u,
+              "Distinct PQ ephemeral seeds must randomize wire envelope (~50% bit diff)");
+    }
+
+    CHECK(ikey_pq_open_key(priv_pq, pub_pq,
+                           sealed_a, MB_LEN + IKEY_PQ_SEAL_OVERHEAD,
+                           opened_1mb) == 0,
+          "PQ Hybrid open of 1 MB key failed");
+    CHECK(memcmp(orig_1mb, opened_1mb, MB_LEN) == 0,
+          "PQ Hybrid unwrapped 1 MB key must match original bit-for-bit");
+
+    /* Tamper inside Module-LWE lattice ciphertext -> FO implicit rejection + SIV fail */
+    sealed_a[200u] ^= 0x04u;
+    CHECK(ikey_pq_open_key(priv_pq, pub_pq,
+                           sealed_a, MB_LEN + IKEY_PQ_SEAL_OVERHEAD,
+                           opened_1mb) == -1,
+          "Tampered Module-LWE lattice ciphertext must be rejected (IND-CCA2 FO)");
+
+    /* Restore lattice ciphertext, tamper inside wrapped 1 MB body -> SIV fail */
+    sealed_a[200u] ^= 0x04u;
+    sealed_a[MB_LEN] ^= 0x01u;
+    CHECK(ikey_pq_open_key(priv_pq, pub_pq,
+                           sealed_a, MB_LEN + IKEY_PQ_SEAL_OVERHEAD,
+                           opened_1mb) == -1,
+          "Tampered PQ wrapped 1 MB key body must be rejected");
+
+    /* Non-canonical public key coefficient (>= 3329 = 0xD01) must be rejected on seal */
+    pub_pq[64u] = 0xFFu;
+    pub_pq[65u] = 0xFFu;
+    CHECK(ikey_pq_seal_key(pub_pq, ephem_seed1, sizeof(ephem_seed1) - 1u,
+                           orig_1mb, 32u, sealed_a) == -1,
+          "Non-canonical Module-LWE public key coefficient >= 3329 must be rejected");
+
+    printf("        PASS: PQ Hybrid (Warped-Tangent + Unit-Circle MLWE-768) 1 MB verified.\n");
+
+    free(priv_pq);
+    free(pub_pq);
+    free(orig_1mb);
+    free(sealed_a);
+    free(sealed_b);
+    free(opened_1mb);
+}
+
 int main(void)
 {
     printf("========================================================================\n");
-    printf(" Infinikey (IKEY) - 32-Bit Unit-Circle, IHASH & Warped-Tangent Suite\n");
+    printf(" Infinikey (IKEY) - 32-Bit Unit-Circle, IHASH & PQ-Tangent Test Suite\n");
     printf("========================================================================\n");
 
     test_unit_circle_algebra();
@@ -654,10 +741,11 @@ int main(void)
     test_warped_tangent_algebra();
     test_asymmetric_1mb_key_exchange();
     test_ihash_sponge();
+    test_pq_hybrid_1mb_kem();
 
     printf("========================================================================\n");
     if (g_failures == 0) {
-        printf(" ALL 9 SUITES PASSED (0 failures, 100%% 32-bit int math, 0 float ops)\n");
+        printf(" ALL 10 SUITES PASSED (0 failures, 100%% 32-bit int math, 0 float ops)\n");
         printf("========================================================================\n");
         return 0;
     } else {

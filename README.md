@@ -40,7 +40,8 @@ flowchart TD
     PI --> IHASH
     ARX --> IHASH
 
-    WT["Warped-Tangent Curve: x^2 + y^2 == 1 + d*x^2*y^2 (mod 2^255 - 19)"] --> KEM["IKEY-TAN-KEM: Ephemeral Up-to-MB Key Encapsulation"]
+    WT["Warped-Tangent Curve: x^2 + y^2 == 1 + d*x^2*y^2 (mod 2^255 - 19)"] --> KEM["IKEY-TAN-KEM & IKEY-PQTAN-768 (--pq / --lattice)"]
+    MLWE["Cyclotomic Unit-Circle Lattice: Z_3329[X]/(X^256 + 1), Module-LWE k=3"] --> KEM
     IKEY --> KEM
 
     IHASH --> EMAC["EMAC: Epoch-Keyed HMAC + Schnorr Proof (Browser -> Backend Auth)"]
@@ -53,7 +54,8 @@ flowchart TD
 | :--- | :--- | :--- | :--- |
 | **`IKEY-Sym`** | [`ikey.h`](ikey.h), [`ikey.c`](ikey.c) | Symmetric Stream Cipher, `MAC`, and `IKEY-SIV` AEAD | Exact $r=1$ unit-circle rotor over $\mathbb{Z}_{2^{31}-1}[\sqrt{2}, \sqrt{3}]$ + non-commutative ARX tumblers; accepts arbitrary-length keys and optional IVs |
 | **`IHASH`** | [`ihash.h`](ihash.h), [`ihash.c`](ihash.c) | Keyless SHA-like Cryptographic Hash (`256` / `512` / `XOF`) | $128$-bit rate, $\ge 384$-bit capacity sponge with $16$ quarter-round ARX layers coupled to the $r=1$ rotor |
-| **`IKEY-TAN-KEM`** | [`ikey_tan.h`](ikey_tan.h), [`ikey_tan.c`](ikey_tan.c) | Asymmetric Ephemeral Key Encapsulation (up to $1\text{ MiB}$ keys) | Projective Warped-Tangent Addition Law $\tan(\alpha \oplus \beta)$ over $\mathbb{F}_{2^{255}-19}$ in $32 \times 8$-bit `uint32_t` limbs |
+| **`IKEY-TAN-KEM`** | [`ikey_tan.h`](ikey_tan.h), [`ikey_tan.c`](ikey_tan.c) | Compact Classical Key Encapsulation (`32 B` pubkey) | Projective Warped-Tangent Addition Law $\tan(\alpha \oplus \beta)$ over $\mathbb{F}_{2^{255}-19}$ in $32 \times 8$-bit `uint32_t` limbs |
+| **`IKEY-PQTAN-768`** | [`ikey_pq.h`](ikey_pq.h), [`ikey_pq.c`](ikey_pq.c) | **Post-Quantum Hybrid KEM (`--pq` / `--lattice`)** | Pairs Warped-Tangent + Cyclotomic Unit-Circle `Module-LWE` ($R_{3329} = \mathbb{Z}_{3329}[X]/(X^{256}+1)$, $k=3$, Fujisaki–Okamoto CCA2) |
 | **`EMAC`** | [`emac.h`](emac.h), [`emac.c`](emac.c) | Epoch-Keyed MAC for Browser $\to$ Backend Password Auth | `IHMAC-512` keyed by Epoch Time $T$ + $252$-bit Schnorr proof; validates later hashes against stored registration hashes without plaintext |
 
 ---
@@ -130,17 +132,21 @@ printf "Top secret payload" | ./ikey enc -k "my-secret-key" -i "nonce-01" --hex
 ./ikey dec -k "my-secret-key" --siv -in cipher.ikey -out recovered.txt
 ```
 
-### 4. Ephemeral $1\text{ MiB}$ Asymmetric Key Transport (`tan-keygen` / `tan-seal` / `tan-open`)
+### 4. Ephemeral $1\text{ MiB}$ Key Transport (`--pq` / `--lattice` Post-Quantum Hybrid or Classical)
 ```sh
-# Generate session recipient keypair
-./ikey tan-keygen -pub session_bob.pub -sec session_bob.sec
-
-# Sender generates a 1 MiB OS-random key and seals it to session_bob.pub
+# Option A (Recommended): Post-Quantum Hybrid (--pq or --lattice)
+# Combines Warped-Tangent + Cyclotomic Unit-Circle Module-LWE-768
+./ikey tan-keygen --pq -pub bob_pq.pub -sec bob_pq.sec
 head -c 1048576 /dev/urandom > master_1mb.key
-./ikey tan-seal -peer session_bob.pub -in master_1mb.key -out master_1mb.kex
+./ikey tan-seal   --pq -peer bob_pq.pub -in master_1mb.key -out master_1mb_pq.kex
+./ikey tan-open   --pq -sec bob_pq.sec -pub bob_pq.pub -in master_1mb_pq.kex -out unwrapped_1mb.key
 
-# Recipient unwraps & authenticates the 1 MiB key, then encrypts/decrypts with it
-./ikey tan-open -sec session_bob.sec -pub session_bob.pub -in master_1mb.kex -out unwrapped_1mb.key
+# Option B: Ultra-compact 32-byte Classical Warped-Tangent mode (omit --pq)
+./ikey tan-keygen -pub session_bob.pub -sec session_bob.sec
+./ikey tan-seal   -peer session_bob.pub -in master_1mb.key -out master_1mb.kex
+./ikey tan-open   -sec session_bob.sec -pub session_bob.pub -in master_1mb.kex -out unwrapped_1mb.key
+
+# Encrypt & decrypt files using the transported 1 MiB key
 ./ikey enc --key-file unwrapped_1mb.key --siv -in plain.txt -out cipher.ikey
 ```
 
@@ -160,14 +166,15 @@ DJT=$(./emac hash "correct-horse-battery-staple")
 
 ## Concrete Parameter Profiles & Security Summary
 
-| Profile | Primitive | Key / Token Size | Classical Security Target | Primary Constraint / Notes |
+| Profile | Primitive | Key / Token Size | Security Target | Primary Constraint / Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| **`IKEY-MCU-256`** | `IKEY-Sym` + `SIV` | $32\text{ B}$ key, $16\text{ B}$ tag | $128$-bit AEAD / $256$-bit key | $\le 320\text{ B}$ stack RAM; use unique IV or `--siv` |
-| **`IKEY-Transport-1M`** | `IKEY-TAN-KEM` | $32\text{ B}$ pubkey, $\le 1\text{ MiB}$ wrap | $128$-bit ECDLP (`Gap-CDH`) | Rotate ephemeral `.sec` keys per session for forward secrecy |
+| **`IKEY-MCU-256`** | `IKEY-Sym` + `SIV` | $32\text{ B}$ key, $16\text{ B}$ tag | $128$-bit AEAD / PQ-Grover | $\le 320\text{ B}$ stack RAM; use unique IV or `--siv` |
+| **`IKEY-PQTAN-768`** | **`tan-seal --pq` (`--lattice`)** | **$1,216\text{ B}$ pubkey, $+1,584\text{ B}$ wrap** | **NIST Cat-3 PQ (`MLWE-768`) + `ECDLP`** | **Post-quantum wire confidentiality for $\le 1\text{ MiB}$ keys** |
+| **`IKEY-TAN-1M`** | `tan-seal` (default) | $32\text{ B}$ pubkey, $+48\text{ B}$ wrap | $126$-bit Classical ECDLP | Ultra-compact classical mode |
 | **`IHASH-256` / `512`** | `IHASH` | $32\text{ B}$ / $64\text{ B}$ digest | $128$-bit / $192$-bit sponge bound | Deterministic keyless hash |
 | **`EMAC-WebAuth-30`** | `EMAC` | $205$-char Base32 ($128\text{ B}$) | $126$-bit Schnorr unforgeability | Update stored DB token `rjf := djt` on login; pre-hash weak passwords with `Argon2id` |
 
-> **Research & Production Notice:** `IKEY`, `IHASH`, and `EMAC` are original cryptographic constructions accompanied by formal specifications and reductions in [`docs/`](docs/), but have not yet undergone independent third-party cryptanalysis. Review [`docs/SPEC-IKEY.md`](docs/SPEC-IKEY.md) §7 and [`docs/SPEC-EMAC.md`](docs/SPEC-EMAC.md) §5 for complete operational bounds and failure modes before deploying in high-assurance production systems.
+> **Research & Production Notice:** `IKEY`, `IHASH`, `IKEY-PQTAN-768`, and `EMAC` are original cryptographic constructions accompanied by formal specifications and reductions in [`docs/`](docs/), but have not yet undergone independent third-party cryptanalysis. Review [`docs/SPEC-IKEY.md`](docs/SPEC-IKEY.md) §7 and [`docs/SPEC-EMAC.md`](docs/SPEC-EMAC.md) §5 for complete operational bounds and failure modes before deploying in high-assurance production systems.
 
 ---
 
@@ -179,15 +186,16 @@ DJT=$(./emac hash "correct-horse-battery-staple")
 ├── Makefile             # C99 build (-mgeneral-regs-only) & zero-FPU verification
 ├── README.md            # Project overview, architecture & CLI guide
 ├── docs/
-│   ├── SPEC-IKEY.md     # Formal paper & proofs: IKEY-Sym, IHASH, and IKEY-TAN-KEM
+│   ├── SPEC-IKEY.md     # Formal paper & proofs: IKEY-Sym, IHASH, TAN-KEM & PQTAN-768
 │   └── SPEC-EMAC.md     # Formal paper & proofs: EMAC Epoch-Keyed Authentication
 ├── ikey.h / ikey.c      # 16-angle unit-circle algebra, combination lock, stream & SIV
 ├── ihash.h / ihash.c    # Keyless SHA-like sponge hash family (IHASH-256 / 512 / XOF)
 ├── ikey_tan.h / .c      # Projective Warped-Tangent ephemeral key encapsulation
+├── ikey_pq.h / .c       # Post-Quantum Hybrid KEM (--pq / --lattice: MLWE-768 + Tangent)
 ├── emac.h / emac.c      # Epoch-keyed HMAC + Schnorr proof (Browser -> Backend auth)
 ├── ikey_cli.c           # CLI utility (`./ikey`)
 ├── emac_cli.c           # CLI utility (`./emac`)
-├── test_ikey.c          # 9-suite algebraic, statistical & 1 MB KEM test runner
+├── test_ikey.c          # 10-suite algebraic, statistical, 1 MB KEM & PQ test runner
 └── test_emac.c          # 6-suite EMAC registration, login & anti-spoof test runner
 ```
 

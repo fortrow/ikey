@@ -191,6 +191,19 @@ $$\tau(P_1 \oplus P_2) = \left(\frac{\tau_1 + \tau_2}{1 - \tau_1 \tau_2}\right) 
   5. Computes $(\text{tag}, C) = \mathsf{SIV\text{-}Enc}(W, \mathsf{pk}_e, K_{\text{sym}})$, zeroizes $(s_e, W)$, and outputs $\mathsf{env} = (\mathsf{pk}_e \parallel \text{tag} \parallel C)$.
 * **`Open(sk_R, pk_R, env)`:** Decodes $\mathsf{pk}_e$, computes $S = \mathsf{Clamp}(\mathsf{sk}_R) \cdot Q_e$ (aborting if $S = (0,1)$), derives $W$, and returns $\mathsf{SIV\text{-}Dec}(W, \mathsf{pk}_e, \text{tag}, C)$.
 
+### 4.3 Post-Quantum Hybrid Mode `IKEY-PQTAN-768` (`--pq` / `--lattice`)
+
+To eliminate vulnerability to Shor's quantum period-finding algorithm on $\mathcal{E}(\mathbb{F}_p)$, `IKEY-PQTAN-768` pairs the Warped-Tangent exchange with a **Cyclotomic Unit-Circle Module-LWE** trapdoor (`NIST ML-KEM-768` / Category-$3$ parameterization):
+
+1. **Cyclotomic Unit-Circle Ring $R_q$:**
+   $$R_q = \mathbb{Z}_q[X] / (X^n + 1), \qquad n = 256,\quad q = 3329,\quad k = 3,\quad \eta = 2$$
+   Over $\mathbb{C}$, the roots of $X^{256} + 1 = 0$ are the $512$-th primitive roots of unity $e^{i(2j+1)\pi/256}$ on the Euclidean unit circle. Over $\mathbb{Z}_{3329}$, negacyclic multiplication satisfies $X^{256} \equiv -1 \equiv 3328 \pmod{3329}$, with maximum $32$-bit column sum $256 \times 3328^2 = 2,835,349,504 < 2^{32}$, reduced in constant time without hardware division via $2^{16} \equiv 2285 \pmod{3329}$ and $\lfloor 2^{26}/3329 \rfloor = 20158$.
+2. **Module-LWE Key Generation:**
+   Expands uniform matrix $\mathbf{A} \in R_q^{3 \times 3}$ via rejection sampling on `IHASH-XOF`($\rho_A$), samples secret/error vectors $\mathbf{s}, \mathbf{e} \leftarrow \mathsf{CBD}_2^{3}$ (coefficients in $\{-2,-1,0,1,2\}$), and outputs $\mathbf{t} = \mathbf{A}\mathbf{s} + \mathbf{e} \bmod q$ ($1,184\text{ B}$ lattice public key $+ 32\text{ B}$ $\mathsf{pk}_{\text{tan}} = \mathbf{1,216\text{ B}}$ total).
+3. **Fujisaki–Okamoto (`FO`) IND-CCA2 Transform & `X-Wing` Combiner:**
+   * **Encapsulation:** Samples $m \stackrel{\$}{\leftarrow} \{0,1\}^{256}$, computes $(K_{\text{pq}}, r_{\text{coins}}) = \mathsf{IHASH512}(\text{dom}_G \parallel m \parallel \mathsf{IHASH256}(\mathsf{pk}_{\text{mlwe}}))$, encrypts $\mathbf{u} = \mathbf{A}^T\mathbf{r} + \mathbf{e}_1 \bmod q$ and $v = \mathbf{t}^T\mathbf{r} + e_2 + 1665 m \bmod q$ ($1,536\text{ B}$), runs the ephemeral Warped-Tangent step $(S_{\text{tan}}, \tau(S_{\text{tan}}))$, and derives $W = \mathsf{IHASH512}(\text{dom}_{\text{comb}} \parallel K_{\text{pq}} \parallel \mathsf{Encode}(S_{\text{tan}}) \parallel \tau(S_{\text{tan}}) \parallel \mathsf{pk}_{e,\text{tan}} \parallel \mathsf{pk}_{R,\text{tan}} \parallel H(\mathsf{ct}_{\text{pq}}) \parallel H(\mathsf{pk}))$.
+   * **Decapsulation & Noise Margin:** Computes $w = v - \mathbf{s}^T\mathbf{u} = (\mathbf{e}^T\mathbf{r} - \mathbf{s}^T\mathbf{e}_1 + e_2) + 1665 m \bmod 3329$. With uncompressed $12$-bit $(\mathbf{u}, v)$, error variance is $\sigma^2 = 2kn(\eta/2)^2 + (\eta/2) = 1537$ ($\sigma \approx 39.2$), placing the decoding threshold $832$ at $> 21.2\sigma$ ($\text{DFR} < 2^{-210}$). Re-encrypts $m'$ under $r'_{\text{coins}}$ in constant time, implicitly substituting $\mathsf{IHASH256}(z_{\text{fo}} \parallel \mathsf{ct}_{\text{pq}})$ on mismatch, and opens `IKEY-SIV` (`+1,584 B` total overhead).
+
 ---
 
 ## 5. Security Model and Reductions
@@ -206,8 +219,9 @@ It is essential to separate what an **"unlimited key size"** provides informatio
    * **What Keys $|K| > 64$ Bytes Actually Achieve:**
      1. *Entropy Extraction from Imperfect Sources:* If a real-world key source has low min-entropy rate $\alpha \ll 1$ bits/byte (e.g., human text, sensor telemetry, or partially degraded RNG), absorbing a multi-kilobyte or $1\text{ MiB}$ file ensures $H_\infty(K) = \alpha |K| \ge 512$ bits saturates the full tumbler state.
      2. *Information-Theoretic Key Unrecovery (Many-to-One Preimage Ambiguity):* For $|K| = 1\text{ MiB}$ ($8,388,608$ bits), the map $K \mapsto S$ has average preimage multiplicity $2^{8,388,608 - 589} = 2^{8,388,019}$. Even a **computationally unbounded** adversary given the full internal state $S$ loses $8,388,019$ bits of information about $K$ and cannot uniquely identify which $1\text{ MiB}$ key file was used.
-2. **Asymmetric Trapdoor Bottleneck (`IKEY-TAN-KEM`):**
-   Encapsulating a $1\text{ MiB}$ key $K_{\text{sym}}$ via `IKEY-TAN-KEM` preserves the full $8\text{ Mbit}$ entropy between honest endpoints if the asymmetric trapdoor remains unbroken, **but** computationally reduces confidentiality on the wire to the $252$-bit Elliptic Curve Discrete Logarithm / Gap-CDH problem on $\mathcal{E}(\mathbb{F}_p)$ ($\approx 2^{126}$ classical Pollard-$\rho$ group operations; $O((\log p)^3)$ quantum gates under Shor's algorithm).
+2. **Classical vs. Post-Quantum Asymmetric Trapdoor Bounds:**
+   * **Default `IKEY-TAN-KEM` (`32 B` pubkey):** Computationally reduces wire confidentiality of $K_{\text{sym}}$ to $252$-bit ECDLP / Gap-CDH on $\mathcal{E}(\mathbb{F}_p)$ ($\approx 2^{126}$ classical Pollard-$\rho$ operations; vulnerable to Shor's quantum algorithm).
+   * **Hybrid `IKEY-PQTAN-768` (`--pq` / `--lattice`, `1,216 B` pubkey):** Reduces wire confidentiality to the **conjunction** of `Gap-CDH` on $\mathcal{E}[\ell]$ *and* `Module-LWE`$(3, 256, 3329, \mathsf{CBD}_2)$. Even against a quantum adversary equipped with Shor's algorithm (breaking `Gap-CDH`), wire confidentiality holds under NIST Category-$3$ `Module-LWE` hardness ($\approx 2^{165}$ quantum Core-SVP gates).
 
 ### 5.2 Security Theorems (Reductions)
 
@@ -218,12 +232,12 @@ $$\mathbf{Adv}^{\text{dae}}_{\text{IKEY-SIV}}(\mathcal{A}) \le \epsilon_{\text{p
 
 *Proof Sketch.* Replace $\mathsf{MAC}(K, \cdot, \cdot)$ with a uniform random function $F$ at cost $\epsilon_{\text{prf}}$. Across $q$ distinct $(IV_i, M_i)$ encryption queries, the synthetic tags $\tau_i = F(IV_i, M_i) \in \{0,1\}^{128}$ are independent and uniform, colliding with probability at most $\binom{q}{2} 2^{-128} < q^2 / 2^{129}$. Conditioning on no tag collision, each session state is seeded with a fresh $\tau_i$, rendering the ciphertexts indistinguishable from uniform strings within $\epsilon_{\text{stream}}$. For any decryption forgery query $(IV^*, \tau^*, C^*)$ not output by the encryption oracle: if $(IV^*, M^*)$ is fresh, $F(IV^*, M^*) = \tau^*$ holds with probability $2^{-128}$; if $(IV^*, M^*) = (IV_i, M_i)$ for a prior query $i$, bijection of the stream transform under fixed $(IV_i, \tau_i)$ forces $C^* = C_i$, contradicting freshness. Thus $q_{\text{dec}}$ forgery attempts succeed with probability at most $q_{\text{dec}} / 2^{128}$. $\blacksquare$
 
-**Theorem 2 (IND-CCA2 Security of `IKEY-TAN-KEM` Key Transport).**  
-*Model the wrapping-key derivation $\mathcal{H}$ as a Random Oracle and assume `IKEY-SIV` is a secure DAE scheme and the Gap Computational Diffie–Hellman (`Gap-CDH`) problem is hard in the prime-order subgroup $\mathcal{E}[\ell]$. For any PPT IND-CCA2 adversary $\mathcal{A}$ making $q_{\text{ro}}$ Random Oracle queries and $q_{\text{open}}$ decapsulation queries against recipient key $\mathsf{pk}_R = s_R G$:*
+**Theorem 2 (Dual Classical + Post-Quantum IND-CCA2 Security of `IKEY-PQTAN-768`).**  
+*In the Random Oracle / Quantum Random Oracle Model (`ROM`/`QROM`), `IKEY-PQTAN-768` (`--pq` / `--lattice`) is IND-CCA2 secure whenever **either** `Gap-CDH` is hard in $\mathcal{E}[\ell]$ **or** `Module-LWE`$(3, 256, 3329, \mathsf{CBD}_2)$ is hard:*
 
-$$\mathbf{Adv}^{\text{ind-cca2}}_{\text{TAN-KEM}}(\mathcal{A}) \le \mathbf{Adv}^{\text{gap-cdh}}_{\mathcal{E}[\ell]}(\mathcal{B}) + \mathbf{Adv}^{\text{dae}}_{\text{IKEY-SIV}}(\mathcal{D}) + \frac{q_{\text{open}}}{2^{128}}$$
+$$\mathbf{Adv}^{\text{ind-cca2}}_{\text{PQTAN-768}}(\mathcal{A}) \le \min\Big(\mathbf{Adv}^{\text{gap-cdh}}_{\mathcal{E}[\ell]}(\mathcal{B}_1),\; 2\,\mathbf{Adv}^{\text{mlwe}}_{3,256,3329}(\mathcal{B}_2) + q_{\text{ro}}\cdot\text{DFR}\Big) + \mathbf{Adv}^{\text{dae}}_{\text{IKEY-SIV}}(\mathcal{D}) + \frac{q_{\text{open}}}{2^{128}}$$
 
-*Proof Sketch.* By Proposition 2 and cofactor-$8$ scalar clamping ($8 \mid s_R, 8 \mid s_e$) paired with the explicit $S \neq (0,1)$ check, every accepted shared point $S$ lies non-trivially inside the prime-order subgroup $\mathcal{E}[\ell]$, preventing Lim–Lee small-subgroup and twist attacks. Given a Gap-CDH challenge $(U = uG, V = vG)$ with DDH oracle $\mathcal{O}_{\text{ddh}}$, simulator $\mathcal{B}$ sets $\mathsf{pk}_R = U$ and challenge ephemeral key $\mathsf{pk}_e^* = V$. Decapsulation queries on $\mathsf{pk}_e \neq \mathsf{pk}_e^*$ are answered consistently by matching $( \mathsf{pk}_e, S_i )$ in the Random Oracle table via $\mathcal{O}_{\text{ddh}}(\mathsf{pk}_R, \mathsf{pk}_e, S_i)$, while queries reusing $\mathsf{pk}_e^*$ with $(\text{tag}, C) \neq (\text{tag}^*, C^*)$ are rejected with probability $1 - 2^{-128}$ by `IKEY-SIV` authenticity. Unless $\mathcal{A}$ queries $\mathcal{H}$ on the exact CDH point $\text{CDH}(U, V)$ (allowing $\mathcal{B}$ to extract the solution via $\mathcal{O}_{\text{ddh}}$), the challenge `wrap_key` $W^*$ is uniform and independent of $\mathcal{A}$'s view, reducing ciphertext indistinguishability to `IKEY-SIV`. $\blacksquare$
+*Proof Sketch.* By Hofheinz–Hövelmanns–Kiltz (`FO` implicit-rejection transform) and Barbosa et al. / Connolly–Schwabe–Stebila (`X-Wing` split-KEM combiner), the combiner absorbs full transcripts $(\mathsf{pk}_{e,\text{tan}}, \mathsf{pk}_{R,\text{tan}}, H(\mathsf{ct}_{\text{pq}}), H(\mathsf{pk}))$ alongside $(K_{\text{pq}}, S_{\text{tan}})$. If a quantum adversary breaks $\mathcal{E}[\ell]$ completely (recovering $s_{R,\text{tan}}$ and $S_{\text{tan}}$), simulation of the `FO`-transformed Module-LWE component ensures $K_{\text{pq}}^*$ remains indistinguishable from uniform up to $2\,\mathbf{Adv}^{\text{mlwe}} + q_{\text{ro}} 2^{-210}$ unless $\mathcal{A}$ solves `Module-LWE`; conversely, if `Module-LWE` were broken classically, `Gap-CDH` keeps $S_{\text{tan}}^*$ unpredictable. $\blacksquare$
 
 ---
 
@@ -231,11 +245,11 @@ $$\mathbf{Adv}^{\text{ind-cca2}}_{\text{TAN-KEM}}(\mathcal{A}) \le \mathbf{Adv}^
 
 Although `IKEY` algebraically accepts arbitrary byte lengths, real-world deployments **must** enforce deterministic upper bounds to prevent memory exhaustion (`DoS`), packet fragmentation, and integer counter wrap:
 
-| Parameter Profile | Target Environment | Key Size $\|K\|$ Range | IV Size $\|IV\|$ Range | Max Message $\|M\|$ | Stack RAM | Mode Recommendation |
+| Parameter Profile | Target Environment | Key / Pubkey Size | Envelope Overhead | Max Message $\|M\|$ | Stack RAM | Security Level |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`IKEY-MCU-256`** | $32$-bit Cortex-M0/RISC-V (No FPU) | $32\text{ B}$ ($256\text{ b}$) | $16\text{ B}$ | $64\text{ KiB}$ / frame | $\le 320\text{ B}$ | `IKEY-SIV` or Unique-IV Stream |
-| **`IKEY-Kernel-4K`** | OS Kernel / IPC / Storage | $32\text{ B} - 4\text{ KiB}$ | $16 - 64\text{ B}$ | $1\text{ GiB}$ / IV | $\le 320\text{ B}$ | `IKEY-SIV` (buffer) / Unique-IV Stream |
-| **`IKEY-Transport-1M`** | High-Entropy Hybrid Key Exchange | $64\text{ B} - 1\text{ MiB}$ | $32\text{ B}$ (`ephem_pub`) | $1\text{ MiB}$ key wrap | $\le 2\text{ KiB}$ | `IKEY-TAN-KEM` + `IKEY-SIV` |
+| **`IKEY-MCU-256`** | $32$-bit MCU (No FPU) | $32\text{ B}$ sym key | $+16\text{ B}$ (`SIV`) | $64\text{ KiB}$ / frame | $\le 320\text{ B}$ | $128$-bit AEAD / PQ-Grover |
+| **`IKEY-TAN-1M`** | Compact Classical KEM | $32\text{ B}$ pubkey | $+48\text{ B}$ | $1\text{ MiB}$ key wrap | $\le 2\text{ KiB}$ | $126$-bit Classical ECDLP |
+| **`IKEY-PQTAN-768`** | **Post-Quantum Hybrid (`--pq`)** | **$1,216\text{ B}$ pubkey** | **$+1,584\text{ B}$** | **$1\text{ MiB}$ key wrap** | **$\le 12\text{ KiB}$** | **NIST Cat-3 PQ (`MLWE-768`) + `ECDLP`** |
 
 ### Hard Protocol Limits
 * **Minimum Secret Key Entropy:** $\ge 128$ bits ($16$ bytes of uniform CSPRNG output), recommended $256$ bits ($32$ bytes) minimum.
@@ -253,7 +267,7 @@ Although `IKEY` algebraically accepts arbitrary byte lengths, real-world deploym
    If a recipient reuses a long-lived `IKEY-TAN-KEM` private key $\mathsf{sk}_R$ across sessions without rotating it, compromise of $\mathsf{sk}_R$ allows retroactive decapsulation of recorded `.kex` envelopes. **Mitigation:** Generate fresh ephemeral recipient keypairs per session (`tan-keygen`), authenticate them with an outer digital signature, and call `ikey_zeroize()` immediately after `tan-open`.
 4. **Entropy Starvation During `tan-seal`:**
    If `ephem_seed` repeats across two `tan-seal` invocations to the same `recipient_pub`, the same `ephem_pub` and `wrap_key` are derived (though `IKEY-SIV` still prevents nonce-reuse catastrophic keystream reuse unless the exact same key file is sealed). Always source `ephem_seed` ($\ge 32$ bytes) from a seeded hardware/OS CSPRNG (`/dev/urandom` / `getrandom(2)`).
-5. **Post-Quantum Exposure of `IKEY-TAN-KEM`:**
-   While `IKEY-Sym` with $\ge 256$-bit keys resists Grover's quantum search ($\ge 2^{128}$ quantum queries), `IKEY-TAN-KEM` relies on elliptic-curve discrete logarithms over $\mathbb{F}_{2^{255}-19}$ and is vulnerable to a cryptographically relevant quantum computer running Shor's algorithm.
+5. **Quantum Exposure When `--pq` / `--lattice` Is Omitted:**
+   Compact $32$-byte `IKEY-TAN-KEM` mode relies solely on elliptic-curve discrete logarithms over $\mathbb{F}_{2^{255}-19}$ and is vulnerable to Shor's algorithm on a cryptographically relevant quantum computer. **Mitigation:** Pass `--pq` (or `--lattice`) to enable `IKEY-PQTAN-768` (`Warped-Tangent + Cyclotomic Unit-Circle Module-LWE-768`) whenever post-quantum wire confidentiality is required.
 6. **Hardware Multiplier Timing on Low-End $32$-Bit MCUs:**
    The C implementation avoids secret-dependent branches and secret table indices in `IKEY-TAN-KEM`, and uses $32$-bit ALU multiplies. On legacy $32$-bit microcontrollers whose hardware `MUL` instruction has data-dependent cycle counts (e.g., early ARM7TDMI), constant-time compiler/assembly intrinsics must be verified on target silicon.

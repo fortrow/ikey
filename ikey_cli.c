@@ -8,6 +8,7 @@
 #include "ikey.h"
 #include "ihash.h"
 #include "ikey_tan.h"
+#include "ikey_pq.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,10 +37,10 @@ static void print_usage(const char *prog)
         "  %s hash [-256|-512] [-in <file>]\n"
         "  %s enc  [options] [-in <file>] [-out <file>]\n"
         "  %s dec  [options] [-in <file>] [-out <file>]\n\n"
-        "Asymmetric Warped-Tangent Commands (supports MB-scale IKEY keys):\n"
-        "  %s tan-keygen -pub <pubfile> -sec <secfile> [-seed <text>]\n"
-        "  %s tan-seal   -peer <peer.pub> -in <ikey.key> -out <sealed.kex>\n"
-        "  %s tan-open   -sec <my.sec> -pub <my.pub> -in <sealed.kex> -out <ikey.key>\n\n"
+        "Asymmetric Warped-Tangent & Post-Quantum Hybrid Commands (MB-scale keys):\n"
+        "  %s tan-keygen [--pq|--lattice] -pub <pubfile> -sec <secfile> [-seed <text>]\n"
+        "  %s tan-seal   [--pq|--lattice] -peer <peer.pub> -in <ikey.key> -out <sealed.kex>\n"
+        "  %s tan-open   [--pq|--lattice] -sec <my.sec> -pub <my.pub> -in <sealed.kex> -out <ikey.key>\n\n"
         "Symmetric Key & IV Options:\n"
         "  -k <text>         Secret key passphrase string\n"
         "  -K <hex>          Secret key as hexadecimal bytes\n"
@@ -277,18 +278,26 @@ static int cmd_hash(int argc, char **argv)
     return 0;
 }
 
+static int is_pq_flag(const char *arg)
+{
+    return (strcmp(arg, "--pq") == 0 || strcmp(arg, "--lattice") == 0) ? 1 : 0;
+}
+
 static int cmd_tan_keygen(int argc, char **argv)
 {
     const char *pub_path = NULL;
     const char *sec_path = NULL;
     const char *seed_str = NULL;
+    int use_pq = 0;
     uint8_t entropy[64];
-    uint8_t priv[IKEY_TAN_PRIVKEY_BYTES];
-    uint8_t pub[IKEY_TAN_PUBKEY_BYTES];
+    uint8_t priv[IKEY_PQ_PRIVKEY_BYTES];
+    uint8_t pub[IKEY_PQ_PUBKEY_BYTES];
+    size_t priv_len, pub_len;
     int i, rc = 1;
 
     for (i = 2; i < argc; ++i) {
-        if (strcmp(argv[i], "-pub") == 0 && i + 1 < argc) pub_path = argv[++i];
+        if (is_pq_flag(argv[i])) use_pq = 1;
+        else if (strcmp(argv[i], "-pub") == 0 && i + 1 < argc) pub_path = argv[++i];
         else if (strcmp(argv[i], "-sec") == 0 && i + 1 < argc) sec_path = argv[++i];
         else if (strcmp(argv[i], "-seed") == 0 && i + 1 < argc) seed_str = argv[++i];
         else { fprintf(stderr, "Unknown option: %s\n", argv[i]); return 1; }
@@ -298,16 +307,27 @@ static int cmd_tan_keygen(int argc, char **argv)
         return 1;
     }
 
+    priv_len = use_pq ? IKEY_PQ_PRIVKEY_BYTES : IKEY_TAN_PRIVKEY_BYTES;
+    pub_len  = use_pq ? IKEY_PQ_PUBKEY_BYTES  : IKEY_TAN_PUBKEY_BYTES;
+
     if (seed_str) {
-        ikey_tan_keygen_from_seed((const uint8_t *)seed_str, strlen(seed_str), priv, pub);
+        if (use_pq) {
+            ikey_pq_keygen_from_seed((const uint8_t *)seed_str, strlen(seed_str), priv, pub);
+        } else {
+            ikey_tan_keygen_from_seed((const uint8_t *)seed_str, strlen(seed_str), priv, pub);
+        }
     } else {
         if (get_os_urandom(entropy, sizeof(entropy)) != 0) return 1;
-        ikey_tan_keygen_from_seed(entropy, sizeof(entropy), priv, pub);
+        if (use_pq) {
+            ikey_pq_keygen_from_seed(entropy, sizeof(entropy), priv, pub);
+        } else {
+            ikey_tan_keygen_from_seed(entropy, sizeof(entropy), priv, pub);
+        }
         ikey_zeroize(entropy, sizeof(entropy));
     }
 
-    if (write_file_bytes(pub_path, pub, sizeof(pub)) == 0 &&
-        write_file_bytes(sec_path, priv, sizeof(priv)) == 0) {
+    if (write_file_bytes(pub_path, pub, pub_len) == 0 &&
+        write_file_bytes(sec_path, priv, priv_len) == 0) {
         rc = 0;
     }
     ikey_zeroize(priv, sizeof(priv));
@@ -319,16 +339,18 @@ static int cmd_tan_seal(int argc, char **argv)
     const char *peer_path = NULL;
     const char *in_path   = NULL;
     const char *out_path  = NULL;
-    uint8_t peer[IKEY_TAN_PUBKEY_BYTES];
+    int use_pq = 0;
+    uint8_t peer[IKEY_PQ_PUBKEY_BYTES];
     uint8_t ephem_seed[64];
     uint8_t *key_in = NULL;
-    size_t key_len = 0u;
+    size_t key_len = 0u, peer_len, overhead;
     uint8_t *sealed = NULL;
     FILE *fp;
-    int i, rc = 1;
+    int i, rc = 1, seal_rc;
 
     for (i = 2; i < argc; ++i) {
-        if (strcmp(argv[i], "-peer") == 0 && i + 1 < argc) peer_path = argv[++i];
+        if (is_pq_flag(argv[i])) use_pq = 1;
+        else if (strcmp(argv[i], "-peer") == 0 && i + 1 < argc) peer_path = argv[++i];
         else if (strcmp(argv[i], "-in") == 0 && i + 1 < argc) in_path = argv[++i];
         else if (strcmp(argv[i], "-out") == 0 && i + 1 < argc) out_path = argv[++i];
         else { fprintf(stderr, "Unknown option: %s\n", argv[i]); return 1; }
@@ -337,7 +359,11 @@ static int cmd_tan_seal(int argc, char **argv)
         fprintf(stderr, "Error: tan-seal requires -peer <pub>, -in <keyfile>, -out <sealed>\n");
         return 1;
     }
-    if (read_file_exact(peer_path, peer, sizeof(peer)) != 0) return 1;
+
+    peer_len = use_pq ? IKEY_PQ_PUBKEY_BYTES  : IKEY_TAN_PUBKEY_BYTES;
+    overhead = use_pq ? IKEY_PQ_SEAL_OVERHEAD : IKEY_TAN_SEAL_OVERHEAD;
+
+    if (read_file_exact(peer_path, peer, peer_len) != 0) return 1;
     if (get_os_urandom(ephem_seed, sizeof(ephem_seed)) != 0) return 1;
 
     fp = fopen(in_path, "rb");
@@ -353,15 +379,18 @@ static int cmd_tan_seal(int argc, char **argv)
     }
     fclose(fp);
 
-    sealed = (uint8_t *)malloc(key_len + IKEY_TAN_SEAL_OVERHEAD);
+    sealed = (uint8_t *)malloc(key_len + overhead);
     if (!sealed) goto done;
 
-    if (ikey_tan_seal_key(peer, ephem_seed, sizeof(ephem_seed),
-                          key_in, key_len, sealed) != 0) {
-        fprintf(stderr, "Error: invalid recipient tangent public key.\n");
+    seal_rc = use_pq
+        ? ikey_pq_seal_key(peer, ephem_seed, sizeof(ephem_seed), key_in, key_len, sealed)
+        : ikey_tan_seal_key(peer, ephem_seed, sizeof(ephem_seed), key_in, key_len, sealed);
+
+    if (seal_rc != 0) {
+        fprintf(stderr, "Error: invalid recipient public key.\n");
         goto done;
     }
-    if (write_file_bytes(out_path, sealed, key_len + IKEY_TAN_SEAL_OVERHEAD) == 0) {
+    if (write_file_bytes(out_path, sealed, key_len + overhead) == 0) {
         rc = 0;
     }
 
@@ -378,17 +407,19 @@ static int cmd_tan_open(int argc, char **argv)
     const char *pub_path = NULL;
     const char *in_path  = NULL;
     const char *out_path = NULL;
-    uint8_t priv[IKEY_TAN_PRIVKEY_BYTES];
-    uint8_t pub[IKEY_TAN_PUBKEY_BYTES];
+    int use_pq = 0;
+    uint8_t priv[IKEY_PQ_PRIVKEY_BYTES];
+    uint8_t pub[IKEY_PQ_PUBKEY_BYTES];
     uint8_t *sealed = NULL;
-    size_t sealed_len = 0u;
+    size_t sealed_len = 0u, priv_len, pub_len, overhead;
     uint8_t *key_out = NULL;
     size_t key_len = 0u;
     FILE *fp;
-    int i, rc = 1;
+    int i, rc = 1, open_rc;
 
     for (i = 2; i < argc; ++i) {
-        if (strcmp(argv[i], "-sec") == 0 && i + 1 < argc) sec_path = argv[++i];
+        if (is_pq_flag(argv[i])) use_pq = 1;
+        else if (strcmp(argv[i], "-sec") == 0 && i + 1 < argc) sec_path = argv[++i];
         else if (strcmp(argv[i], "-pub") == 0 && i + 1 < argc) pub_path = argv[++i];
         else if (strcmp(argv[i], "-in") == 0 && i + 1 < argc) in_path = argv[++i];
         else if (strcmp(argv[i], "-out") == 0 && i + 1 < argc) out_path = argv[++i];
@@ -398,8 +429,13 @@ static int cmd_tan_open(int argc, char **argv)
         fprintf(stderr, "Error: tan-open requires -sec, -pub, -in, -out\n");
         return 1;
     }
-    if (read_file_exact(sec_path, priv, sizeof(priv)) != 0 ||
-        read_file_exact(pub_path, pub, sizeof(pub)) != 0) {
+
+    priv_len = use_pq ? IKEY_PQ_PRIVKEY_BYTES : IKEY_TAN_PRIVKEY_BYTES;
+    pub_len  = use_pq ? IKEY_PQ_PUBKEY_BYTES  : IKEY_TAN_PUBKEY_BYTES;
+    overhead = use_pq ? IKEY_PQ_SEAL_OVERHEAD : IKEY_TAN_SEAL_OVERHEAD;
+
+    if (read_file_exact(sec_path, priv, priv_len) != 0 ||
+        read_file_exact(pub_path, pub, pub_len) != 0) {
         ikey_zeroize(priv, sizeof(priv));
         return 1;
     }
@@ -417,16 +453,20 @@ static int cmd_tan_open(int argc, char **argv)
     }
     fclose(fp);
 
-    if (sealed_len < IKEY_TAN_SEAL_OVERHEAD) {
+    if (sealed_len < overhead) {
         fprintf(stderr, "Error: sealed key envelope truncated.\n");
         goto done;
     }
-    key_len = sealed_len - IKEY_TAN_SEAL_OVERHEAD;
+    key_len = sealed_len - overhead;
     key_out = (uint8_t *)malloc(key_len ? key_len : 1u);
     if (!key_out) goto done;
 
-    if (ikey_tan_open_key(priv, pub, sealed, sealed_len, key_out) != 0) {
-        fprintf(stderr, "Error: tangent key unwrap failed (tampered envelope or wrong key).\n");
+    open_rc = use_pq
+        ? ikey_pq_open_key(priv, pub, sealed, sealed_len, key_out)
+        : ikey_tan_open_key(priv, pub, sealed, sealed_len, key_out);
+
+    if (open_rc != 0) {
+        fprintf(stderr, "Error: key unwrap failed (tampered envelope or wrong key).\n");
         goto done;
     }
     if (write_file_bytes(out_path, key_out, key_len) == 0) {

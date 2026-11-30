@@ -17,8 +17,9 @@
 
 The abstract mathematical primitives, security models (information-theoretic vs. computational hardness), formal security proofs, concrete parameter sets, and failure-mode analyses are documented separately from the C reference implementation:
 
-* **[`docs/SPEC-IKEY.md`](docs/SPEC-IKEY.md)** — *Formal Specification and Security Analysis of Infinikey (`IKEY`)* (`IKEY-Sym`, `IHASH-256/512`, and `IKEY-TAN-KEM`)
+* **[`docs/SPEC-IKEY.md`](docs/SPEC-IKEY.md)** — *Formal Specification and Security Analysis of Infinikey (`IKEY`)* (`IKEY-Sym`, `IHASH-256/512`, `IKEY-TAN-KEM`, and `IKEY-PQTAN-768`)
 * **[`docs/SPEC-EMAC.md`](docs/SPEC-EMAC.md)** — *Formal Specification and Security Analysis of `EMAC` (Epoch-Based Message Authentication Code)*
+* **[`docs/TEST-VECTORS.md`](docs/TEST-VECTORS.md)** — *Official Reproducible Known-Answer Test (`KAT`) Vectors* (`./ikey kat`)
 
 ---
 
@@ -57,6 +58,7 @@ flowchart TD
 | **`IKEY-TAN-KEM`** | [`ikey_tan.h`](ikey_tan.h), [`ikey_tan.c`](ikey_tan.c) | Compact Classical Key Encapsulation (`32 B` pubkey) | Projective Warped-Tangent Addition Law $\tan(\alpha \oplus \beta)$ over $\mathbb{F}_{2^{255}-19}$ in $32 \times 8$-bit `uint32_t` limbs |
 | **`IKEY-PQTAN-768`** | [`ikey_pq.h`](ikey_pq.h), [`ikey_pq.c`](ikey_pq.c) | **Post-Quantum Hybrid KEM (`--pq` / `--lattice`)** | Pairs Warped-Tangent + Cyclotomic Unit-Circle `Module-LWE` ($R_{3329} = \mathbb{Z}_{3329}[X]/(X^{256}+1)$, $k=3$, Fujisaki–Okamoto CCA2) |
 | **`EMAC`** | [`emac.h`](emac.h), [`emac.c`](emac.c) | Epoch-Keyed MAC for Browser $\to$ Backend Password Auth | `IHMAC-512` keyed by Epoch Time $T$ + $252$-bit Schnorr proof; validates later hashes against stored registration hashes without plaintext |
+| **`IKEY-Util`** | [`ikey_util.h`](ikey_util.h), [`ikey_util.c`](ikey_util.c) | CSPRNG Key/IV Gen, Auto-IV & Text Codecs | OS CSPRNG + `IHASH-XOF` whitening, `--auto-iv` wrappers, and `Hex` / `Base64` / `Base64URL` / `Base32` codecs |
 
 ---
 
@@ -99,45 +101,77 @@ Requires any standard C99 compiler (`gcc` or `clang`) and `make`—zero external
 ```sh
 make
 make test
+make demo
 make check-no-fpu
 ```
 
-* `./test_ikey` runs all **9 verification suites** ($r=1$ unit-circle algebra, $1\text{ MB}$ streamed keys, symbolic $\pi$ key tests, $128$-trial IV/SIV avalanche, $\chi^2$ known-plaintext signature erasure, `IHASH-256/512` sponge avalanche, Warped-Tangent addition theorem, and $1\text{ MB}$ ephemeral key encapsulation).
+* `./test_ikey` runs all **11 verification suites** ($r=1$ unit-circle algebra, $1\text{ MB}$ streamed keys, symbolic $\pi$ key tests, $128$-trial IV/SIV avalanche, $\chi^2$ known-plaintext signature erasure, `IHASH-256/512` sponge avalanche, Warped-Tangent addition theorem, $1\text{ MB}$ classical & `--pq` hybrid key encapsulation, `Hex`/`Base64`/`Base64URL`/`Base32` codecs, CSPRNG key/IV generation, and Auto-IV envelopes).
 * `./test_emac` runs all **6 `EMAC` verification suites** (4-day registration-to-login flow, directed anti-symmetry, live nanosecond ordering, active timeframe bounds, backward/forward client clock spoofing, tamper rejection, and post-2038 $32$-bit epoch rollover).
-* `make check-no-fpu` disassembles `ikey.o`, `ihash.o`, `ikey_tan.o`, and `emac.o` to confirm zero floating-point/SIMD registers.
+* `make demo` compiles and runs [`examples/demo_api.c`](examples/demo_api.c), demonstrating the C API end-to-end.
+* `make check-no-fpu` disassembles all library object files to confirm zero floating-point/SIMD registers.
 
 ---
 
 ## Command-Line Usage
 
-### 1. Keyless SHA-Like Hashing (`./ikey hash`)
+### 1. Secure Random Key & IV Generation (`gen-key` / `gen-iv`)
+```sh
+# Generate a 256-bit (32 B) key in hex (default) or Base64 / Base64URL / Base32
+./ikey gen-key
+./ikey gen-key -bytes 64 --base64
+./ikey gen-iv  -bytes 16 --hex
+
+# Generate a 1 MiB binary key file (writes raw bytes automatically with -out)
+./ikey gen-key -mb 1 -out master_1mb.key
+```
+
+### 2. Encoding & Decoding Helpers (`encode` / `decode`)
+Supports `hex`, `base64` (`b64`), `base64url` (`b64url`), and `base32` (`b32`), with whitespace-tolerant decoding:
+```sh
+printf "Unit circle!" | ./ikey encode base64url
+printf "VW5pdCBjaXJjbGUh\n" | ./ikey decode base64url
+```
+
+### 3. Symmetric Encryption & Decryption (`enc` / `dec` with `--auto-iv` & Formats)
+```sh
+# Generate a Base64 key and encrypt/decrypt with automatic 16B CSPRNG IV + SIV + Base64URL
+KEY=$(./ikey gen-key -bytes 64 --base64)
+CT=$(printf "Top secret payload" | ./ikey enc --key-b64 "$KEY" --auto-iv --siv --base64url)
+printf "%s\n" "$CT" | ./ikey dec --key-b64 "$KEY" --auto-iv --siv --base64url
+
+# File encryption using an arbitrary-size key file
+./ikey enc --key-file master_1mb.key --auto-iv --siv -in plain.txt -out cipher.ikey
+./ikey dec --key-file master_1mb.key --auto-iv --siv -in cipher.ikey -out recovered.txt
+```
+
+### 4. Keyless SHA-Like Hashing (`./ikey hash`)
 ```sh
 printf "hello world" | ./ikey hash -256
-printf "hello world" | ./ikey hash -512
+printf "hello world" | ./ikey hash -512 --base64url
 ./ikey hash -256 -in README.md
 ```
 
-### 2. Inspect the $16$ Exact Unit-Circle Angles
+### 5. Testing, KAT Vectors, Statistical Inspector & Benchmarks
 ```sh
+# Print all 16 exact 32-bit integer unit-circle angles
 ./ikey angles
+
+# Print reproducible Known-Answer Test (KAT) vectors
+./ikey kat
+
+# Run chi-squared, monobit, serial-XOR & duplicate-block statistical analysis on ciphertext
+./ikey enc -k "test-key" --auto-iv -in README.md | ./ikey inspect
+
+# Run throughput (MiB/s) and latency (ops/s, us/op) benchmarks
+./ikey bench
 ```
 
-### 3. Symmetric Encryption & Decryption (`./ikey enc` / `dec`)
-```sh
-# Passphrase + optional IV (stream mode)
-printf "Top secret payload" | ./ikey enc -k "my-secret-key" -i "nonce-01" --hex
-
-# Synthetic IV mode (--siv): full-file avalanche + integrity without an external IV
-./ikey enc -k "my-secret-key" --siv -in plain.txt -out cipher.ikey
-./ikey dec -k "my-secret-key" --siv -in cipher.ikey -out recovered.txt
-```
-
-### 4. Ephemeral $1\text{ MiB}$ Key Transport (`--pq` / `--lattice` Post-Quantum Hybrid or Classical)
+### 6. Ephemeral $1\text{ MiB}$ Key Transport (`--pq` / `--lattice` Post-Quantum Hybrid or Classical)
 ```sh
 # Option A (Recommended): Post-Quantum Hybrid (--pq or --lattice)
 # Combines Warped-Tangent + Cyclotomic Unit-Circle Module-LWE-768
 ./ikey tan-keygen --pq -pub bob_pq.pub -sec bob_pq.sec
-head -c 1048576 /dev/urandom > master_1mb.key
+./ikey gen-key -mb 1 -out master_1mb.key
 ./ikey tan-seal   --pq -peer bob_pq.pub -in master_1mb.key -out master_1mb_pq.kex
 ./ikey tan-open   --pq -sec bob_pq.sec -pub bob_pq.pub -in master_1mb_pq.kex -out unwrapped_1mb.key
 
@@ -145,12 +179,9 @@ head -c 1048576 /dev/urandom > master_1mb.key
 ./ikey tan-keygen -pub session_bob.pub -sec session_bob.sec
 ./ikey tan-seal   -peer session_bob.pub -in master_1mb.key -out master_1mb.kex
 ./ikey tan-open   -sec session_bob.sec -pub session_bob.pub -in master_1mb.kex -out unwrapped_1mb.key
-
-# Encrypt & decrypt files using the transported 1 MiB key
-./ikey enc --key-file unwrapped_1mb.key --siv -in plain.txt -out cipher.ikey
 ```
 
-### 5. Browser-to-Backend Epoch Authentication (`./emac`)
+### 7. Browser-to-Backend Epoch Authentication (`./emac`)
 ```sh
 # 1. Browser generates registration hash; backend verifies freshness & stores RJF
 RJF=$(./emac hash "correct-horse-battery-staple")
@@ -187,15 +218,19 @@ DJT=$(./emac hash "correct-horse-battery-staple")
 ├── README.md            # Project overview, architecture & CLI guide
 ├── docs/
 │   ├── SPEC-IKEY.md     # Formal paper & proofs: IKEY-Sym, IHASH, TAN-KEM & PQTAN-768
-│   └── SPEC-EMAC.md     # Formal paper & proofs: EMAC Epoch-Keyed Authentication
+│   ├── SPEC-EMAC.md     # Formal paper & proofs: EMAC Epoch-Keyed Authentication
+│   └── TEST-VECTORS.md  # Official Known-Answer Test (KAT) reference vectors
+├── examples/
+│   └── demo_api.c       # End-to-end C library quickstart (`make demo`)
 ├── ikey.h / ikey.c      # 16-angle unit-circle algebra, combination lock, stream & SIV
 ├── ihash.h / ihash.c    # Keyless SHA-like sponge hash family (IHASH-256 / 512 / XOF)
 ├── ikey_tan.h / .c      # Projective Warped-Tangent ephemeral key encapsulation
 ├── ikey_pq.h / .c       # Post-Quantum Hybrid KEM (--pq / --lattice: MLWE-768 + Tangent)
+├── ikey_util.h / .c     # Hex/Base64/Base64URL/Base32 codecs, CSPRNG & Auto-IV helpers
 ├── emac.h / emac.c      # Epoch-keyed HMAC + Schnorr proof (Browser -> Backend auth)
-├── ikey_cli.c           # CLI utility (`./ikey`)
+├── ikey_cli.c           # CLI toolkit (`./ikey`: enc/dec, gen-key/iv, kat, inspect, bench)
 ├── emac_cli.c           # CLI utility (`./emac`)
-├── test_ikey.c          # 10-suite algebraic, statistical, 1 MB KEM & PQ test runner
+├── test_ikey.c          # 11-suite algebraic, statistical, PQ & codec test runner
 └── test_emac.c          # 6-suite EMAC registration, login & anti-spoof test runner
 ```
 

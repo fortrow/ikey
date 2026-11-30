@@ -12,6 +12,7 @@
 #include "ihash.h"
 #include "ikey_tan.h"
 #include "ikey_pq.h"
+#include "ikey_util.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -726,10 +727,86 @@ static void test_pq_hybrid_1mb_kem(void)
     free(opened_1mb);
 }
 
+/*
+ * 11. Test Encoding/Decoding Codecs, CSPRNG Key/IV Gen & Auto-IV Envelopes
+ */
+static void test_codecs_csprng_and_auto_iv(void)
+{
+    uint8_t raw[130], dec[140];
+    char txt[300];
+    uint8_t k1[64], k2[64], iv1[16], iv2[16];
+    uint8_t msg[77], env1[128], env2[128], pt_out[128];
+    size_t len, out_len = 0u, e1_len = 0u, e2_len = 0u, pt_len = 0u, i;
+
+    printf("[11/11] Testing Hex/Base64/Base64URL/Base32 codecs, CSPRNG & Auto-IV...\n");
+
+    for (i = 0u; i < sizeof(raw); ++i) {
+        raw[i] = (uint8_t)((i * 179u + 0xA3u) & 0xFFu);
+    }
+
+    /* RFC 4648 known Base64 vector: "foobar" -> "Zm9vYmFy" */
+    (void)ikey_base64_encode((const uint8_t *)"foobar", 6u, txt);
+    CHECK(strcmp(txt, "Zm9vYmFy") == 0, "RFC 4648 Base64('foobar') must equal 'Zm9vYmFy'");
+
+    /* Exhaustive round-trip across lengths 0..130 for all 4 formats */
+    for (len = 0u; len <= 130u; ++len) {
+        ikey_encoding_t fmts[4] = {
+            IKEY_FMT_HEX, IKEY_FMT_BASE64, IKEY_FMT_BASE64URL, IKEY_FMT_BASE32
+        };
+        uint32_t f;
+        for (f = 0u; f < 4u; ++f) {
+            size_t slen = ikey_encode_format(fmts[f], raw, len, txt);
+            CHECK(ikey_decode_format(fmts[f], txt, slen, dec, &out_len) == 0,
+                  "Codec round-trip decode failed");
+            CHECK(out_len == len && (len == 0u || memcmp(raw, dec, len) == 0),
+                  "Codec round-trip byte mismatch");
+        }
+    }
+
+    /* Whitespace tolerance & invalid string rejection */
+    CHECK(ikey_hex_decode(" 0x4a 6f\n68\t6E ", 15u, dec, &out_len) == 0 &&
+          out_len == 4u && memcmp(dec, "John", 4u) == 0,
+          "Hex decoder must tolerate 0x prefix and whitespace");
+    CHECK(ikey_hex_decode("abc", 3u, dec, &out_len) == -1,
+          "Odd-length hex string must be rejected");
+    CHECK(ikey_base64_decode("Zm9v====", 8u, dec, &out_len) == -1,
+          "Malformed Base64 padding must be rejected");
+
+    /* CSPRNG key & IV uniqueness */
+    CHECK(ikey_generate_key(k1, sizeof(k1)) == 0 &&
+          ikey_generate_key(k2, sizeof(k2)) == 0,
+          "CSPRNG ikey_generate_key failed");
+    CHECK(ikey_ct_memcmp(k1, k2, sizeof(k1)) != 0,
+          "Consecutive CSPRNG 512-bit keys must differ");
+
+    CHECK(ikey_generate_iv(iv1, sizeof(iv1)) == 0 &&
+          ikey_generate_iv(iv2, sizeof(iv2)) == 0,
+          "CSPRNG ikey_generate_iv failed");
+    CHECK(ikey_ct_memcmp(iv1, iv2, sizeof(iv1)) != 0,
+          "Consecutive CSPRNG 128-bit IVs must differ");
+
+    /* Auto-IV + SIV AEAD round-trip, randomization & tamper rejection */
+    for (i = 0u; i < sizeof(msg); ++i) msg[i] = (uint8_t)(i ^ 0x55u);
+    CHECK(ikey_encrypt_auto_iv(k1, sizeof(k1), 1, msg, sizeof(msg), env1, &e1_len) == 0 &&
+          ikey_encrypt_auto_iv(k1, sizeof(k1), 1, msg, sizeof(msg), env2, &e2_len) == 0,
+          "Auto-IV SIV encryption failed");
+    CHECK(e1_len == sizeof(msg) + 32u && memcmp(env1, env2, e1_len) != 0,
+          "Two Auto-IV encryptions of identical plaintext must produce distinct outputs");
+    CHECK(ikey_decrypt_auto_iv(k1, sizeof(k1), 1, env1, e1_len, pt_out, &pt_len) == 0 &&
+          pt_len == sizeof(msg) && memcmp(msg, pt_out, sizeof(msg)) == 0,
+          "Auto-IV SIV decryption round-trip failed");
+
+    env1[20u] ^= 0x01u;
+    CHECK(ikey_decrypt_auto_iv(k1, sizeof(k1), 1, env1, e1_len, pt_out, &pt_len) == -1,
+          "Tampered Auto-IV SIV envelope must be rejected");
+
+    printf("        PASS: All 4 codecs (0..130B), CSPRNG key/IV gen & Auto-IV verified.\n");
+}
+
 int main(void)
 {
     printf("========================================================================\n");
-    printf(" Infinikey (IKEY) - 32-Bit Unit-Circle, IHASH & PQ-Tangent Test Suite\n");
+    printf(" Infinikey (IKEY) - 32-Bit Unit-Circle, IHASH, PQ-KEM & Utility Suite\n");
     printf("========================================================================\n");
 
     test_unit_circle_algebra();
@@ -742,10 +819,11 @@ int main(void)
     test_asymmetric_1mb_key_exchange();
     test_ihash_sponge();
     test_pq_hybrid_1mb_kem();
+    test_codecs_csprng_and_auto_iv();
 
     printf("========================================================================\n");
     if (g_failures == 0) {
-        printf(" ALL 10 SUITES PASSED (0 failures, 100%% 32-bit int math, 0 float ops)\n");
+        printf(" ALL 11 SUITES PASSED (0 failures, 100%% 32-bit int math, 0 float ops)\n");
         printf("========================================================================\n");
         return 0;
     } else {

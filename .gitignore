@@ -4,6 +4,7 @@ ikey
 emac
 test_ikey
 test_emac
+examples/demo_api
 *.key
 *.sec
 *.pub

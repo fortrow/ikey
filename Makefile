@@ -7,9 +7,10 @@ CLI       = ikey
 EMAC_CLI  = emac
 TEST_IKEY = test_ikey
 TEST_EMAC = test_emac
-OBJS      = ikey.o ihash.o ikey_tan.o ikey_pq.o emac.o
+DEMO      = examples/demo_api
+OBJS      = ikey.o ihash.o ikey_tan.o ikey_pq.o ikey_util.o emac.o
 
-.PHONY: all test check-no-fpu clean
+.PHONY: all test demo check-no-fpu clean
 
 all: $(LIB) $(CLI) $(EMAC_CLI) $(TEST_IKEY) $(TEST_EMAC)
 
@@ -25,23 +26,32 @@ ikey_tan.o: ikey_tan.c ikey_tan.h ikey.h
 ikey_pq.o: ikey_pq.c ikey_pq.h ikey_tan.h ihash.h ikey.h
 	$(CC) $(CFLAGS) -c ikey_pq.c -o ikey_pq.o
 
+ikey_util.o: ikey_util.c ikey_util.h ihash.h ikey.h
+	$(CC) $(CFLAGS) -c ikey_util.c -o ikey_util.o
+
 emac.o: emac.c emac.h ihash.h ikey.h ikey_tan.h
 	$(CC) $(CFLAGS) -c emac.c -o emac.o
 
 $(LIB): $(OBJS)
 	$(AR) rcs $(LIB) $(OBJS)
 
-$(CLI): ikey_cli.c $(LIB) ikey.h ihash.h ikey_tan.h ikey_pq.h
+$(CLI): ikey_cli.c $(LIB) ikey.h ihash.h ikey_tan.h ikey_pq.h ikey_util.h emac.h
 	$(CC) $(CFLAGS) ikey_cli.c $(LIB) -o $(CLI)
 
 $(EMAC_CLI): emac_cli.c $(LIB) emac.h
 	$(CC) $(CFLAGS) emac_cli.c $(LIB) -o $(EMAC_CLI)
 
-$(TEST_IKEY): test_ikey.c $(LIB) ikey.h ihash.h ikey_tan.h ikey_pq.h
+$(TEST_IKEY): test_ikey.c $(LIB) ikey.h ihash.h ikey_tan.h ikey_pq.h ikey_util.h
 	$(CC) $(CFLAGS) test_ikey.c $(LIB) -o $(TEST_IKEY)
 
 $(TEST_EMAC): test_emac.c $(LIB) emac.h ikey.h
 	$(CC) $(CFLAGS) test_emac.c $(LIB) -o $(TEST_EMAC)
+
+$(DEMO): examples/demo_api.c $(LIB)
+	$(CC) $(CFLAGS) examples/demo_api.c $(LIB) -o $(DEMO)
+
+demo: $(DEMO)
+	./$(DEMO)
 
 test: $(TEST_IKEY) $(TEST_EMAC) $(CLI) $(EMAC_CLI)
 	./$(TEST_IKEY)
@@ -56,4 +66,4 @@ check-no-fpu: $(OBJS)
 	fi
 
 clean:
-	rm -f *.o $(LIB) $(CLI) $(EMAC_CLI) $(TEST_IKEY) $(TEST_EMAC)
+	rm -f *.o $(LIB) $(CLI) $(EMAC_CLI) $(TEST_IKEY) $(TEST_EMAC) $(DEMO)

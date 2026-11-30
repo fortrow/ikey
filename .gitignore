@@ -1,0 +1,11 @@
+*.o
+*.a
+ikey
+emac
+test_ikey
+test_emac
+*.key
+*.sec
+*.pub
+*.kex
+*.hex

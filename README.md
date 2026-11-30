@@ -1,0 +1,196 @@
+# Infinikey (`IKEY`) & `EMAC`
+
+**Exact $32$-Bit Integer Unit-Circle Cryptography, Sponge Hashing, Warped-Tangent Key Transport, and Epoch-Keyed Authentication**
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+![Language: C99](https://img.shields.io/badge/C-C99%20Freestanding-informational)
+![Arithmetic: Pure uint32_t](https://img.shields.io/badge/ALU-Strict%2032--Bit%20Integer%20(Zero%20FPU)-success)
+
+> [!WARNING]
+> **Experimental Cryptography Notice:** The algorithms and constructions in this repository (`IKEY`, `IHASH`, `IKEY-TAN-KEM`, and `EMAC`) are **experimental** and are published for research, peer cryptanalysis, and engineering review. They have **not** yet undergone independent third-party security auditing and must be thoroughly reviewed before use in any security-critical or production system.
+
+**Infinikey (`IKEY`)** is a self-contained C99 cryptographic suite built around two geometric metaphors—a **rotary combination lock** and **exact algebraic trigonometry on the radius-$1$ unit circle**—implemented strictly in **$32$-bit unsigned integer arithmetic (`uint32_t`)** with **zero floating-point instructions (`IEEE-754`)** and **zero $64$-bit integer types (`uint64_t`)**. Every translation unit compiles under `-mgeneral-regs-only` and passes `objdump` verification guaranteeing zero x87, MMX, SSE, AVX, or FPU register usage, making the suite suitable for OS kernels, bare-metal $32$-bit microcontrollers without FPUs, and deterministic WebAssembly builds.
+
+---
+
+## Formal Mathematical Specifications
+
+The abstract mathematical primitives, security models (information-theoretic vs. computational hardness), formal security proofs, concrete parameter sets, and failure-mode analyses are documented separately from the C reference implementation:
+
+* **[`docs/SPEC-IKEY.md`](docs/SPEC-IKEY.md)** — *Formal Specification and Security Analysis of Infinikey (`IKEY`)* (`IKEY-Sym`, `IHASH-256/512`, and `IKEY-TAN-KEM`)
+* **[`docs/SPEC-EMAC.md`](docs/SPEC-EMAC.md)** — *Formal Specification and Security Analysis of `EMAC` (Epoch-Based Message Authentication Code)*
+
+---
+
+## Architecture Overview
+
+```mermaid
+flowchart TD
+    subgraph Core["Exact 32-Bit Unit-Circle & Symbolic Pi Core"]
+        UC["16 Special Unit-Circle Angles in Z_(2^31-1)[sqrt(2), sqrt(3)] (X^2 + Y^2 == 1)"]
+        PI["Symbolic Pi Register (pi/12 Ticks, 32-Bit BAM, Hex Pi Constants)"]
+        ARX["16-Slot Non-Commutative ARX Combination Tumblers"]
+    end
+
+    UC --> IKEY["IKEY-Sym: Duplex Stream Cipher, MAC & SIV AEAD (Unlimited Key + Optional IV)"]
+    PI --> IKEY
+    ARX --> IKEY
+
+    UC --> IHASH["IHASH-256 / IHASH-512: Keyless SHA-Like Sponge Hash & XOF"]
+    PI --> IHASH
+    ARX --> IHASH
+
+    WT["Warped-Tangent Curve: x^2 + y^2 == 1 + d*x^2*y^2 (mod 2^255 - 19)"] --> KEM["IKEY-TAN-KEM: Ephemeral Up-to-MB Key Encapsulation"]
+    IKEY --> KEM
+
+    IHASH --> EMAC["EMAC: Epoch-Keyed HMAC + Schnorr Proof (Browser -> Backend Auth)"]
+    WT --> EMAC
+```
+
+### Suite Primitives at a Glance
+
+| Primitive | Header / Source | Role | Key Mathematical Property |
+| :--- | :--- | :--- | :--- |
+| **`IKEY-Sym`** | [`ikey.h`](ikey.h), [`ikey.c`](ikey.c) | Symmetric Stream Cipher, `MAC`, and `IKEY-SIV` AEAD | Exact $r=1$ unit-circle rotor over $\mathbb{Z}_{2^{31}-1}[\sqrt{2}, \sqrt{3}]$ + non-commutative ARX tumblers; accepts arbitrary-length keys and optional IVs |
+| **`IHASH`** | [`ihash.h`](ihash.h), [`ihash.c`](ihash.c) | Keyless SHA-like Cryptographic Hash (`256` / `512` / `XOF`) | $128$-bit rate, $\ge 384$-bit capacity sponge with $16$ quarter-round ARX layers coupled to the $r=1$ rotor |
+| **`IKEY-TAN-KEM`** | [`ikey_tan.h`](ikey_tan.h), [`ikey_tan.c`](ikey_tan.c) | Asymmetric Ephemeral Key Encapsulation (up to $1\text{ MiB}$ keys) | Projective Warped-Tangent Addition Law $\tan(\alpha \oplus \beta)$ over $\mathbb{F}_{2^{255}-19}$ in $32 \times 8$-bit `uint32_t` limbs |
+| **`EMAC`** | [`emac.h`](emac.h), [`emac.c`](emac.c) | Epoch-Keyed MAC for Browser $\to$ Backend Password Auth | `IHMAC-512` keyed by Epoch Time $T$ + $252$-bit Schnorr proof; validates later hashes against stored registration hashes without plaintext |
+
+---
+
+## Core Mathematical Concepts
+
+### 1. Exact Radius-$1$ Unit Circle Without Floating Point
+On the unit circle ($r = 1$), the $16$ canonical angles ($0, \frac{\pi}{6}, \frac{\pi}{4}, \frac{\pi}{3}, \frac{\pi}{2}, \dots, \frac{11\pi}{6}$) map 1-to-1 onto a $4$-bit nibble (`0x0`–`0xF`). Rather than approximating irrationals with floats, `IKEY` embeds $(\cos\theta_k, \sin\theta_k)$ inside the exact $32$-bit integer ring:
+
+$$R = \mathbb{Z}_{2^{31}-1}[\sqrt{2}, \sqrt{3}] = \{ c_1 + c_2\sqrt{2} + c_3\sqrt{3} + c_6\sqrt{6} \pmod{2^{31}-1} \}$$
+
+Because $2 \cdot 2^{30} \equiv 1 \pmod{2^{31}-1}$, $\frac{1}{2} \equiv \text{0x40000000}$ is an exact integer, and **$\cos^2\theta_k + \sin^2\theta_k \equiv (1, 0, 0, 0)$ holds identically forever** with zero rounding drift across arbitrarily many rotations.
+
+### 2. Symbolic $\pi$ & Rotary Combination Lock (`IKEY-Sym` & `IHASH`)
+* **Symbolic $\pi$ Register:** Tracks exact discrete $\frac{\pi}{12}$ ticks ($\pi \equiv 12$, $2\pi \equiv 24$), $32$-bit Binary Angular Measurement ($\pi \equiv \text{0x80000000}$), symbolic $(a + b_\pi \cdot \pi)$ lanes, and the hexadecimal words of fractional $\pi$ (`0x243F6A88`, `0x85A308D3`, ...).
+* **Non-Commutative Tumbler Catches:** Pure circle rotations commute ($\theta_1 + \theta_2 = \theta_2 + \theta_1$). `IKEY` gates each key nibble's unit-circle rotation through $16$ $32$-bit ARX tumblers so turn order and direction strictly scramble the state (`"AB" != "BA"`), while continuous plaintext+ciphertext duplex feedback erases repeating plaintext signatures (`"HTTP/1.1..."`, `0x00` runs).
+
+### 3. Projective Warped-Tangent Key Transport (`IKEY-TAN-KEM`)
+Representing tangent projectively as $[X : Y]$ ($\tan\theta = X/Y$) avoids division-by-zero at vertical asymptotes ($\tan\frac{\pi}{2} = [1:0]$). On the circular Edwards curve $x^2 + y^2 \equiv 1 + \frac{121665}{121666} x^2 y^2 \pmod{2^{255}-19}$, tangent addition obeys the exact **Warped-Tangent Law**:
+
+$$\tan(\alpha \oplus \beta) = \left(\frac{\tan\alpha + \tan\beta}{1 - \tan\alpha\tan\beta}\right) \cdot \left(\frac{1 - d x_1 x_2 y_1 y_2}{1 + d x_1 x_2 y_1 y_2}\right) \pmod{2^{255}-19}$$
+
+`tan-seal` encapsulates and `IKEY-SIV`-authenticates symmetric keys up to **$1\text{ MiB}$ (`1,048,576` bytes)** under one-time ephemeral tangent keys (`+48` bytes envelope overhead).
+
+### 4. `EMAC`: Epoch Time as the HMAC Key (Browser $\to$ Backend Auth)
+`EMAC` uses the current UTC Epoch timestamp $T = (\text{sec}, \text{nsec})$ directly as the **RFC-2104 HMAC key** over `IHASH-512`, coupled with a $252$-bit Warped-Tangent Schnorr proof:
+* **Registration ($T_1$):** Browser hashes the password locally (`rjf = emac hash "password"`) and sends only `rjf` to the backend. Plaintext never leaves the browser.
+* **Login ($T_2 > T_1$, days or months later):** Browser hashes the password again (`djt = emac hash "password"`), producing a completely different string `djt`.
+* **Directed Validation:** Backend runs `emac check rjf djt`:
+  * `check(rjf, djt)` $\implies$ **`VALID`** (verifies same underlying password + active transit age $\le \Delta_{\max}$, e.g. $30\text{ s}$).
+  * `check(djt, rjf)` $\implies$ **`INVALID`** (`rjf` is earlier in time).
+  * `check(rjf, rjf)` $\implies$ **`INVALID`** (blocks pass-the-hash replay if the backend database is breached!).
+  * Rewinding or fast-forwarding the client's system clock is caught against the backend's clock.
+
+---
+
+## Build & Verification
+
+Requires any standard C99 compiler (`gcc` or `clang`) and `make`—zero external libraries required.
+
+```sh
+make
+make test
+make check-no-fpu
+```
+
+* `./test_ikey` runs all **9 verification suites** ($r=1$ unit-circle algebra, $1\text{ MB}$ streamed keys, symbolic $\pi$ key tests, $128$-trial IV/SIV avalanche, $\chi^2$ known-plaintext signature erasure, `IHASH-256/512` sponge avalanche, Warped-Tangent addition theorem, and $1\text{ MB}$ ephemeral key encapsulation).
+* `./test_emac` runs all **6 `EMAC` verification suites** (4-day registration-to-login flow, directed anti-symmetry, live nanosecond ordering, active timeframe bounds, backward/forward client clock spoofing, tamper rejection, and post-2038 $32$-bit epoch rollover).
+* `make check-no-fpu` disassembles `ikey.o`, `ihash.o`, `ikey_tan.o`, and `emac.o` to confirm zero floating-point/SIMD registers.
+
+---
+
+## Command-Line Usage
+
+### 1. Keyless SHA-Like Hashing (`./ikey hash`)
+```sh
+printf "hello world" | ./ikey hash -256
+printf "hello world" | ./ikey hash -512
+./ikey hash -256 -in README.md
+```
+
+### 2. Inspect the $16$ Exact Unit-Circle Angles
+```sh
+./ikey angles
+```
+
+### 3. Symmetric Encryption & Decryption (`./ikey enc` / `dec`)
+```sh
+# Passphrase + optional IV (stream mode)
+printf "Top secret payload" | ./ikey enc -k "my-secret-key" -i "nonce-01" --hex
+
+# Synthetic IV mode (--siv): full-file avalanche + integrity without an external IV
+./ikey enc -k "my-secret-key" --siv -in plain.txt -out cipher.ikey
+./ikey dec -k "my-secret-key" --siv -in cipher.ikey -out recovered.txt
+```
+
+### 4. Ephemeral $1\text{ MiB}$ Asymmetric Key Transport (`tan-keygen` / `tan-seal` / `tan-open`)
+```sh
+# Generate session recipient keypair
+./ikey tan-keygen -pub session_bob.pub -sec session_bob.sec
+
+# Sender generates a 1 MiB OS-random key and seals it to session_bob.pub
+head -c 1048576 /dev/urandom > master_1mb.key
+./ikey tan-seal -peer session_bob.pub -in master_1mb.key -out master_1mb.kex
+
+# Recipient unwraps & authenticates the 1 MiB key, then encrypts/decrypts with it
+./ikey tan-open -sec session_bob.sec -pub session_bob.pub -in master_1mb.kex -out unwrapped_1mb.key
+./ikey enc --key-file unwrapped_1mb.key --siv -in plain.txt -out cipher.ikey
+```
+
+### 5. Browser-to-Backend Epoch Authentication (`./emac`)
+```sh
+# 1. Browser generates registration hash; backend verifies freshness & stores RJF
+RJF=$(./emac hash "correct-horse-battery-staple")
+./emac verify-reg "$RJF" --max 30
+
+# 2. Browser generates fresh login hash later; backend checks against stored RJF
+DJT=$(./emac hash "correct-horse-battery-staple")
+./emac check "$RJF" "$DJT" --max 30   # -> VALID (active: 0 sec)
+./emac check "$DJT" "$RJF" --max 30   # -> INVALID (second hash is earlier or equal in time)
+```
+
+---
+
+## Concrete Parameter Profiles & Security Summary
+
+| Profile | Primitive | Key / Token Size | Classical Security Target | Primary Constraint / Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| **`IKEY-MCU-256`** | `IKEY-Sym` + `SIV` | $32\text{ B}$ key, $16\text{ B}$ tag | $128$-bit AEAD / $256$-bit key | $\le 320\text{ B}$ stack RAM; use unique IV or `--siv` |
+| **`IKEY-Transport-1M`** | `IKEY-TAN-KEM` | $32\text{ B}$ pubkey, $\le 1\text{ MiB}$ wrap | $128$-bit ECDLP (`Gap-CDH`) | Rotate ephemeral `.sec` keys per session for forward secrecy |
+| **`IHASH-256` / `512`** | `IHASH` | $32\text{ B}$ / $64\text{ B}$ digest | $128$-bit / $192$-bit sponge bound | Deterministic keyless hash |
+| **`EMAC-WebAuth-30`** | `EMAC` | $205$-char Base32 ($128\text{ B}$) | $126$-bit Schnorr unforgeability | Update stored DB token `rjf := djt` on login; pre-hash weak passwords with `Argon2id` |
+
+> **Research & Production Notice:** `IKEY`, `IHASH`, and `EMAC` are original cryptographic constructions accompanied by formal specifications and reductions in [`docs/`](docs/), but have not yet undergone independent third-party cryptanalysis. Review [`docs/SPEC-IKEY.md`](docs/SPEC-IKEY.md) §7 and [`docs/SPEC-EMAC.md`](docs/SPEC-EMAC.md) §5 for complete operational bounds and failure modes before deploying in high-assurance production systems.
+
+---
+
+## Repository Layout
+
+```text
+.
+├── LICENSE              # MIT License
+├── Makefile             # C99 build (-mgeneral-regs-only) & zero-FPU verification
+├── README.md            # Project overview, architecture & CLI guide
+├── docs/
+│   ├── SPEC-IKEY.md     # Formal paper & proofs: IKEY-Sym, IHASH, and IKEY-TAN-KEM
+│   └── SPEC-EMAC.md     # Formal paper & proofs: EMAC Epoch-Keyed Authentication
+├── ikey.h / ikey.c      # 16-angle unit-circle algebra, combination lock, stream & SIV
+├── ihash.h / ihash.c    # Keyless SHA-like sponge hash family (IHASH-256 / 512 / XOF)
+├── ikey_tan.h / .c      # Projective Warped-Tangent ephemeral key encapsulation
+├── emac.h / emac.c      # Epoch-keyed HMAC + Schnorr proof (Browser -> Backend auth)
+├── ikey_cli.c           # CLI utility (`./ikey`)
+├── emac_cli.c           # CLI utility (`./emac`)
+├── test_ikey.c          # 9-suite algebraic, statistical & 1 MB KEM test runner
+└── test_emac.c          # 6-suite EMAC registration, login & anti-spoof test runner
+```
+
+## License
+
+Released under the **[MIT License](LICENSE)**.

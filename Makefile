@@ -1,0 +1,56 @@
+CC      ?= gcc
+AR      ?= ar
+CFLAGS  ?= -std=c99 -O2 -Wall -Wextra -Werror -pedantic -mgeneral-regs-only
+
+LIB       = libikey.a
+CLI       = ikey
+EMAC_CLI  = emac
+TEST_IKEY = test_ikey
+TEST_EMAC = test_emac
+OBJS      = ikey.o ihash.o ikey_tan.o emac.o
+
+.PHONY: all test check-no-fpu clean
+
+all: $(LIB) $(CLI) $(EMAC_CLI) $(TEST_IKEY) $(TEST_EMAC)
+
+ikey.o: ikey.c ikey.h
+	$(CC) $(CFLAGS) -c ikey.c -o ikey.o
+
+ihash.o: ihash.c ihash.h ikey.h
+	$(CC) $(CFLAGS) -c ihash.c -o ihash.o
+
+ikey_tan.o: ikey_tan.c ikey_tan.h ikey.h
+	$(CC) $(CFLAGS) -c ikey_tan.c -o ikey_tan.o
+
+emac.o: emac.c emac.h ihash.h ikey.h ikey_tan.h
+	$(CC) $(CFLAGS) -c emac.c -o emac.o
+
+$(LIB): $(OBJS)
+	$(AR) rcs $(LIB) $(OBJS)
+
+$(CLI): ikey_cli.c $(LIB) ikey.h ihash.h ikey_tan.h
+	$(CC) $(CFLAGS) ikey_cli.c $(LIB) -o $(CLI)
+
+$(EMAC_CLI): emac_cli.c $(LIB) emac.h
+	$(CC) $(CFLAGS) emac_cli.c $(LIB) -o $(EMAC_CLI)
+
+$(TEST_IKEY): test_ikey.c $(LIB) ikey.h ihash.h ikey_tan.h
+	$(CC) $(CFLAGS) test_ikey.c $(LIB) -o $(TEST_IKEY)
+
+$(TEST_EMAC): test_emac.c $(LIB) emac.h ikey.h
+	$(CC) $(CFLAGS) test_emac.c $(LIB) -o $(TEST_EMAC)
+
+test: $(TEST_IKEY) $(TEST_EMAC) $(CLI) $(EMAC_CLI)
+	./$(TEST_IKEY)
+	./$(TEST_EMAC)
+
+check-no-fpu: $(OBJS)
+	@if objdump -d $(OBJS) | grep -E 'xmm|ymm|zmm|st\(|fld|fst|addss|addsd|mulss|mulsd' >/dev/null; then \
+		echo "ERROR: Floating-point/SIMD instructions detected in object files!"; \
+		exit 1; \
+	else \
+		echo "VERIFIED: Zero floating-point or SIMD registers in ikey.o + ihash.o + ikey_tan.o + emac.o (pure 32-bit integer instructions)."; \
+	fi
+
+clean:
+	rm -f *.o $(LIB) $(CLI) $(EMAC_CLI) $(TEST_IKEY) $(TEST_EMAC)

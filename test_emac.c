@@ -20,6 +20,7 @@
 #include "ikey.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int g_failures = 0;
@@ -224,10 +225,114 @@ static void test_epoch_32bit_boundary_wrap(void)
     printf("      PASS: Post-2038 / 32-bit boundary rollover verified (exact 3s active).\n");
 }
 
+/* 7. Post-Quantum Hash-Based EMAC-PQ: Registration -> 4-Day Login & Anti-Symmetry */
+static void test_emac_pq_registration_and_login(void)
+{
+    const uint8_t s1[16] = "pq-browser-reg01";
+    const uint8_t s2[16] = "pq-browser-log02";
+    char *rjf = (char *)malloc(EMAC_PQ_STR_BUF_SIZE);
+    char *djt = (char *)malloc(EMAC_PQ_STR_BUF_SIZE);
+    uint32_t active = 0u;
+
+    printf("[7/9] Testing Hash-Based EMAC-PQ (Zero ECC/Lattice) 4-day registration->login...\n");
+    CHECK(rjf && djt, "Allocate EMAC-PQ token buffers");
+    if (!rjf || !djt) { free(rjf); free(djt); return; }
+
+    emac_pq_hash_at((const uint8_t *)"quantum-safe-password", 21u,
+                    0u, 1700000000u, 0u, s1, rjf);
+    emac_pq_hash_at((const uint8_t *)"quantum-safe-password", 21u,
+                    0u, 1700345600u, 0u, s2, djt);
+
+    CHECK(emac_is_pq_token(rjf) == 1 && emac_is_pq_token(djt) == 1,
+          "EMAC-PQ tokens must be recognized by emac_is_pq_token");
+    CHECK(strcmp(rjf, djt) != 0, "EMAC-PQ registration and login tokens must differ");
+    CHECK(emac_pq_verify_fresh_at(rjf, 0u, 30u, 0u, 1700000001u, 5u, &active) == EMAC_OK &&
+          active == 1u,
+          "Fresh EMAC-PQ registration token must validate");
+    CHECK(emac_pq_check_at(rjf, djt, 0u, 30u, 1, 0u, 1700345602u, 5u, &active) == EMAC_OK &&
+          active == 2u,
+          "EMAC-PQ check(rjf, djt) must be VALID 4 days later");
+    CHECK(emac_pq_check_at(djt, rjf, 0u, 30u, 1, 0u, 1700345602u, 5u, NULL) == EMAC_ERR_TIME_ORDER,
+          "EMAC-PQ reversed check(djt, rjf) must be INVALID");
+    CHECK(emac_pq_check_at(rjf, rjf, 0u, 30u, 1, 0u, 1700345602u, 5u, NULL) == EMAC_ERR_TIME_ORDER,
+          "EMAC-PQ pass-the-hash check(rjf, rjf) must be INVALID");
+
+    printf("      PASS: EMAC-PQ 4-day login VALID (2s active); reversed & replay rejected.\n");
+    free(rjf); free(djt);
+}
+
+/* 8. EMAC-PQ Live Clock Ordering, Timeframes & Clock-Spoofing Defenses */
+static void test_emac_pq_live_and_clock_spoof(void)
+{
+    const uint8_t s1[16] = "pq-clock-salt-01";
+    const uint8_t s2[16] = "pq-clock-salt-02";
+    char *h1 = (char *)malloc(EMAC_PQ_STR_BUF_SIZE);
+    char *h2 = (char *)malloc(EMAC_PQ_STR_BUF_SIZE);
+    uint32_t active = 999u;
+
+    printf("[8/9] Testing EMAC-PQ live OS clock ordering, active window & anti-clock-spoof...\n");
+    CHECK(h1 && h2, "Allocate EMAC-PQ live buffers");
+    if (!h1 || !h2) { free(h1); free(h2); return; }
+
+    CHECK(emac_pq_hash((const uint8_t *)"live-pq-secret", 14u, h1) == 0 &&
+          emac_pq_hash((const uint8_t *)"live-pq-secret", 14u, h2) == 0,
+          "Live EMAC-PQ generation failed");
+    CHECK(emac_pq_check(h1, h2, 0u, 30u, &active) == EMAC_OK,
+          "Live EMAC-PQ check(h1, h2) must succeed");
+    CHECK(emac_pq_check(h2, h1, 0u, 30u, NULL) == EMAC_ERR_TIME_ORDER,
+          "Live EMAC-PQ reversed check(h2, h1) must fail");
+
+    /* Rewound & fast-forwarded clocks */
+    emac_pq_hash_at((const uint8_t *)"pw-spoof", 8u, 0u, 10000u, 0u, s1, h1);
+    emac_pq_hash_at((const uint8_t *)"pw-spoof", 8u, 0u, 90600u, 0u, s2, h2);
+    CHECK(emac_pq_check_at(h1, h2, 0u, 30u, 1, 0u, 90000u, 5u, NULL) == EMAC_ERR_CLOCK_SPOOF,
+          "EMAC-PQ fast-forwarded client clock must return EMAC_ERR_CLOCK_SPOOF");
+
+    emac_pq_hash_at((const uint8_t *)"pw-spoof", 8u, 0u, 10010u, 0u, s2, h2);
+    CHECK(emac_pq_check_at(h1, h2, 0u, 30u, 1, 0u, 90000u, 5u, NULL) == EMAC_ERR_OVER_TIMEFRAME,
+          "EMAC-PQ rewound client clock must return EMAC_ERR_OVER_TIMEFRAME");
+
+    printf("      PASS: EMAC-PQ live clock ordering and anti-spoofing verified.\n");
+    free(h1); free(h2);
+}
+
+/* 9. EMAC-PQ Wrong Password, FORS/Hypertree Tampering & Post-2038 Rollover */
+static void test_emac_pq_mismatch_tamper_and_rollover(void)
+{
+    const uint8_t s1[16] = "pq-tamp-salt-001";
+    const uint8_t s2[16] = "pq-tamp-salt-002";
+    char *t1 = (char *)malloc(EMAC_PQ_STR_BUF_SIZE);
+    char *t2 = (char *)malloc(EMAC_PQ_STR_BUF_SIZE);
+    char *bad_pw = (char *)malloc(EMAC_PQ_STR_BUF_SIZE);
+    uint32_t active = 0u;
+
+    printf("[9/9] Testing EMAC-PQ password mismatch, FORS/Hypertree tamper & 2038 rollover...\n");
+    CHECK(t1 && t2 && bad_pw, "Allocate EMAC-PQ tamper buffers");
+    if (!t1 || !t2 || !bad_pw) { free(t1); free(t2); free(bad_pw); return; }
+
+    emac_pq_hash_at((const uint8_t *)"abc", 3u, 0u, 0xFFFFFFFAu, 0u, s1, t1);
+    emac_pq_hash_at((const uint8_t *)"abc", 3u, 1u, 0x0000000Au, 0u, s2, t2);
+    emac_pq_hash_at((const uint8_t *)"abd", 3u, 1u, 0x0000000Au, 0u, s2, bad_pw);
+
+    CHECK(emac_pq_check_at(t1, t2, 0u, 30u, 1, 1u, 0x0000000Du, 5u, &active) == EMAC_OK &&
+          active == 3u,
+          "EMAC-PQ post-2038 32-bit epoch rollover must succeed (3s active)");
+    CHECK(emac_pq_check_at(t1, bad_pw, 0u, 60u, 0, 0u, 0u, 0u, NULL) == EMAC_ERR_MISMATCH,
+          "EMAC-PQ 1-bit wrong password must return EMAC_ERR_MISMATCH");
+
+    /* Tamper inside FORS signature region -> FORGED_PROOF */
+    t2[2500] = (t2[2500] == 'a') ? 'b' : 'a';
+    CHECK(emac_pq_check_at(t1, t2, 0u, 60u, 0, 0u, 0u, 0u, NULL) == EMAC_ERR_FORGED_PROOF,
+          "Tampered EMAC-PQ FORS proof must be rejected as EMAC_ERR_FORGED_PROOF");
+
+    printf("      PASS: EMAC-PQ mismatch, FORS/Hypertree tamper & 2038 rollover verified.\n");
+    free(t1); free(t2); free(bad_pw);
+}
+
 int main(void)
 {
     printf("========================================================================\n");
-    printf(" EMAC - Epoch-Keyed MAC (Browser -> Backend Auth) Verification Suite\n");
+    printf(" EMAC - Epoch-Keyed MAC (Classical + PQ Hash-Based) Verification Suite\n");
     printf("========================================================================\n");
 
     test_browser_registration_and_login();
@@ -236,10 +341,13 @@ int main(void)
     test_clock_spoofing_defense();
     test_mismatch_and_tampering();
     test_epoch_32bit_boundary_wrap();
+    test_emac_pq_registration_and_login();
+    test_emac_pq_live_and_clock_spoof();
+    test_emac_pq_mismatch_tamper_and_rollover();
 
     printf("========================================================================\n");
     if (g_failures == 0) {
-        printf(" ALL 6 EMAC SUITES PASSED (0 failures, 100%% 32-bit int, 0 float ops)\n");
+        printf(" ALL 9 EMAC SUITES PASSED (0 failures, 100%% 32-bit int, 0 float ops)\n");
         printf("========================================================================\n");
         return 0;
     } else {

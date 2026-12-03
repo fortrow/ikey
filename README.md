@@ -41,11 +41,13 @@ flowchart TD
     PI --> IHASH
     ARX --> IHASH
 
-    WT["Warped-Tangent Curve: x^2 + y^2 == 1 + d*x^2*y^2 (mod 2^255 - 19)"] --> KEM["IKEY-TAN-KEM & IKEY-PQTAN-768 (--pq / --lattice)"]
-    MLWE["Cyclotomic Unit-Circle Lattice: Z_3329[X]/(X^256 + 1), Module-LWE k=3"] --> KEM
+    WT["Warped-Tangent Curve: x^2 + y^2 == 1 + d*x^2*y^2 (mod 2^255 - 19)"] --> KEM["Crypto-Agile PQ KEM Suite (--pq-max / --pq-lwe / --pq-code / --pq-1024)"]
+    MLWE["Module-LWE-1024: Z_3329[X]/(X^256 + 1), k=4"] --> KEM
+    ULWE["Unstructured LWE-1344: n=1344, q=2^16 (No Rings)"] --> KEM
+    CODE["Unit-Circle Multi-Lap Code-HQC-256: F_2[X]/(X^57637 - 1)"] --> KEM
     IKEY --> KEM
 
-    IHASH --> EMAC["EMAC: Epoch-Keyed HMAC + Schnorr Proof (Browser -> Backend Auth)"]
+    IHASH --> EMAC["EMAC & EMAC-PQ: Epoch-Keyed HMAC + Schnorr or Hash-Based FORS/Hypertree"]
     WT --> EMAC
 ```
 
@@ -56,8 +58,10 @@ flowchart TD
 | **`IKEY-Sym`** | [`ikey.h`](ikey.h), [`ikey.c`](ikey.c) | Symmetric Stream Cipher, `MAC`, and `IKEY-SIV` AEAD | Exact $r=1$ unit-circle rotor over $\mathbb{Z}_{2^{31}-1}[\sqrt{2}, \sqrt{3}]$ + non-commutative ARX tumblers; accepts arbitrary-length keys and optional IVs |
 | **`IHASH`** | [`ihash.h`](ihash.h), [`ihash.c`](ihash.c) | Keyless SHA-like Cryptographic Hash (`256` / `512` / `XOF`) | $128$-bit rate, $\ge 384$-bit capacity sponge with $16$ quarter-round ARX layers coupled to the $r=1$ rotor |
 | **`IKEY-TAN-KEM`** | [`ikey_tan.h`](ikey_tan.h), [`ikey_tan.c`](ikey_tan.c) | Compact Classical Key Encapsulation (`32 B` pubkey) | Projective Warped-Tangent Addition Law $\tan(\alpha \oplus \beta)$ over $\mathbb{F}_{2^{255}-19}$ in $32 \times 8$-bit `uint32_t` limbs |
-| **`IKEY-PQTAN-768`** | [`ikey_pq.h`](ikey_pq.h), [`ikey_pq.c`](ikey_pq.c) | **Post-Quantum Hybrid KEM (`--pq` / `--lattice`)** | Pairs Warped-Tangent + Cyclotomic Unit-Circle `Module-LWE` ($R_{3329} = \mathbb{Z}_{3329}[X]/(X^{256}+1)$, $k=3$, Fujisaki–Okamoto CCA2) |
-| **`EMAC`** | [`emac.h`](emac.h), [`emac.c`](emac.c) | Epoch-Keyed MAC for Browser $\to$ Backend Password Auth | `IHMAC-512` keyed by Epoch Time $T$ + $252$-bit Schnorr proof; validates later hashes against stored registration hashes without plaintext |
+| **`IKEY-ULWE-1344`** | [`ikey_lwe.h`](ikey_lwe.h), [`ikey_lwe.c`](ikey_lwe.c) | **Unstructured LWE KEM (`--pq-lwe`, NIST Cat-5)** | Plain unstructured LWE ($n=1344, \bar{n}=8, q=2^{16}$, $\sigma=1.4$, FO CCA2); structurally immune to structured-lattice quantum algorithms |
+| **`IKEY-CODE-HQC256`** | [`ikey_code.h`](ikey_code.h), [`ikey_code.c`](ikey_code.c) | **Unit-Circle Code-Based KEM (`--pq-code`, NIST Cat-5)** | Non-lattice binary QCSD over $\mathbb{F}_2[X]/(X^{57637}-1)$ driven by multi-lap $2\pi$ round trips around the exact $r=1$ unit circle + RS$[90,32,59] \circ 5\times\mathrm{RM}(1,7)$ ECC |
+| **`IKEY-PQ-MAX`** | [`ikey_pq.h`](ikey_pq.h), [`ikey_pq.c`](ikey_pq.c) | **Crypto-Agile Quad-Hybrid KEM (`--pq` / `--pq-max`)** | Self-describing `"IKPQ"` headers combining **Warped-Tangent + MLWE-1024 ($k=4$) + Unstructured LWE-1344 + Unit-Circle Code-HQC-256** via `IHASH-512` |
+| **`EMAC` & `EMAC-PQ`** | [`emac.h`](emac.h), [`emac.c`](emac.c), [`emac_pq.c`](emac_pq.c) | Epoch-Keyed MAC for Browser $\to$ Backend Auth (`--pq`) | `IHMAC-512` keyed by Epoch Time $T$ + $252$-bit Schnorr proof (classical) **or** stateless `IHASH` FORS + 8-layer WOTS+ Merkle Hypertree (`EMAC-PQ`, zero ECC, zero lattices) |
 | **`IKEY-Util`** | [`ikey_util.h`](ikey_util.h), [`ikey_util.c`](ikey_util.c) | CSPRNG Key/IV Gen, Auto-IV & Text Codecs | OS CSPRNG + `IHASH-XOF` whitening, `--auto-iv` wrappers, and `Hex` / `Base64` / `Base64URL` / `Base32` codecs |
 
 ---
@@ -105,8 +109,8 @@ make demo
 make check-no-fpu
 ```
 
-* `./test_ikey` runs all **11 verification suites** ($r=1$ unit-circle algebra, $1\text{ MB}$ streamed keys, symbolic $\pi$ key tests, $128$-trial IV/SIV avalanche, $\chi^2$ known-plaintext signature erasure, `IHASH-256/512` sponge avalanche, Warped-Tangent addition theorem, $1\text{ MB}$ classical & `--pq` hybrid key encapsulation, `Hex`/`Base64`/`Base64URL`/`Base32` codecs, CSPRNG key/IV generation, and Auto-IV envelopes).
-* `./test_emac` runs all **6 `EMAC` verification suites** (4-day registration-to-login flow, directed anti-symmetry, live nanosecond ordering, active timeframe bounds, backward/forward client clock spoofing, tamper rejection, and post-2038 $32$-bit epoch rollover).
+* `./test_ikey` runs all **15 verification suites** ($r=1$ unit-circle algebra, $1\text{ MB}$ streamed keys, symbolic $\pi$ key tests, $128$-trial IV/SIV avalanche, $\chi^2$ known-plaintext signature erasure, `IHASH-256/512` sponge avalanche, Warped-Tangent addition theorem, $1\text{ MB}$ classical & legacy `--pq-768` key encapsulation, `Hex`/`Base64`/`Base64URL`/`Base32` codecs, CSPRNG & Auto-IV, `IKEY-PQTAN-1024` Cat-5, `IKEY-ULWE-1344` unstructured LWE, `IKEY-CODE-HQC256` multi-lap unit-circle code-based KEM & 29-symbol RS+RM ECC, and `IKEY-PQ-MAX` quad-hybrid 1 MiB encapsulation).
+* `./test_emac` runs all **9 `EMAC` verification suites** (6 classical suites + 3 post-quantum hash-based `EMAC-PQ` suites covering 4-day registration-to-login flow, live nanosecond ordering, active timeframe bounds, clock-spoofing defenses, FORS/Hypertree tamper rejection, and post-2038 $32$-bit epoch rollover).
 * `make demo` compiles and runs [`examples/demo_api.c`](examples/demo_api.c), demonstrating the C API end-to-end.
 * `make check-no-fpu` disassembles all library object files to confirm zero floating-point/SIMD registers.
 
@@ -166,31 +170,41 @@ printf "hello world" | ./ikey hash -512 --base64url
 ./ikey bench
 ```
 
-### 6. Ephemeral $1\text{ MiB}$ Key Transport (`--pq` / `--lattice` Post-Quantum Hybrid or Classical)
+### 6. Ephemeral $1\text{ MiB}$ Key Transport (Crypto-Agile PQ Quad-Hybrid, Unstructured LWE, Unit-Circle Code, or Classical)
 ```sh
-# Option A (Recommended): Post-Quantum Hybrid (--pq or --lattice)
-# Combines Warped-Tangent + Cyclotomic Unit-Circle Module-LWE-768
-./ikey tan-keygen --pq -pub bob_pq.pub -sec bob_pq.sec
+# Option A (Recommended — Maximum Immunity): Quad-Hybrid (--pq / --pq-max)
+# Combines Warped-Tangent + MLWE-1024 + Unstructured LWE-1344 + Unit-Circle Code-HQC-256
+./ikey tan-keygen --pq-max  -pub bob_max.pub  -sec bob_max.sec
 ./ikey gen-key -mb 1 -out master_1mb.key
-./ikey tan-seal   --pq -peer bob_pq.pub -in master_1mb.key -out master_1mb_pq.kex
-./ikey tan-open   --pq -sec bob_pq.sec -pub bob_pq.pub -in master_1mb_pq.kex -out unwrapped_1mb.key
+./ikey tan-seal -peer bob_max.pub -in master_1mb.key -out master_1mb_max.kex
+./ikey tan-open -sec bob_max.sec -pub bob_max.pub -in master_1mb_max.kex -out unwrapped_1mb.key
 
-# Option B: Ultra-compact 32-byte Classical Warped-Tangent mode (omit --pq)
+# Option B (Specialized Crypto-Agile Profiles — `tan-seal`/`tan-open` auto-detect headers):
+./ikey tan-keygen --pq-lwe  -pub bob_lwe.pub  -sec bob_lwe.sec   # Unstructured LWE-1344 (no rings)
+./ikey tan-keygen --pq-code -pub bob_code.pub -sec bob_code.sec  # Unit-Circle Multi-Lap Code-HQC-256
+./ikey tan-keygen --pq-1024 -pub bob_1024.pub -sec bob_1024.sec  # Module-LWE-1024 (k=4, Cat-5)
+./ikey tan-keygen --pq-768  -pub bob_768.pub  -sec bob_768.sec   # Legacy Module-LWE-768 (k=3, Cat-3)
+
+# Option C: Ultra-compact 32-byte Classical Warped-Tangent mode (omit --pq*)
 ./ikey tan-keygen -pub session_bob.pub -sec session_bob.sec
 ./ikey tan-seal   -peer session_bob.pub -in master_1mb.key -out master_1mb.kex
 ./ikey tan-open   -sec session_bob.sec -pub session_bob.pub -in master_1mb.kex -out unwrapped_1mb.key
 ```
 
-### 7. Browser-to-Backend Epoch Authentication (`./emac`)
+### 7. Browser-to-Backend Epoch Authentication (`./emac` Classical & `--pq` Hash-Based)
 ```sh
-# 1. Browser generates registration hash; backend verifies freshness & stores RJF
+# Post-Quantum Hash-Based EMAC-PQ (zero elliptic curves, zero lattices):
+RJF=$(./emac hash --pq "correct-horse-battery-staple")
+./emac verify-reg "$RJF" --max 30
+DJT=$(./emac hash --pq "correct-horse-battery-staple")
+./emac check "$RJF" "$DJT" --max 30   # -> VALID (auto-detects EMAC-PQ!)
+./emac check "$DJT" "$RJF" --max 30   # -> INVALID (second hash is earlier or equal in time)
+
+# Compact Classical EMAC (205 chars, omit --pq):
 RJF=$(./emac hash "correct-horse-battery-staple")
 ./emac verify-reg "$RJF" --max 30
-
-# 2. Browser generates fresh login hash later; backend checks against stored RJF
 DJT=$(./emac hash "correct-horse-battery-staple")
-./emac check "$RJF" "$DJT" --max 30   # -> VALID (active: 0 sec)
-./emac check "$DJT" "$RJF" --max 30   # -> INVALID (second hash is earlier or equal in time)
+./emac check "$RJF" "$DJT" --max 30
 ```
 
 ---
@@ -199,11 +213,16 @@ DJT=$(./emac hash "correct-horse-battery-staple")
 
 | Profile | Primitive | Key / Token Size | Security Target | Primary Constraint / Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| **`IKEY-MCU-256`** | `IKEY-Sym` + `SIV` | $32\text{ B}$ key, $16\text{ B}$ tag | $128$-bit AEAD / PQ-Grover | $\le 320\text{ B}$ stack RAM; use unique IV or `--siv` |
-| **`IKEY-PQTAN-768`** | **`tan-seal --pq` (`--lattice`)** | **$1,216\text{ B}$ pubkey, $+1,584\text{ B}$ wrap** | **NIST Cat-3 PQ (`MLWE-768`) + `ECDLP`** | **Post-quantum wire confidentiality for $\le 1\text{ MiB}$ keys** |
-| **`IKEY-TAN-1M`** | `tan-seal` (default) | $32\text{ B}$ pubkey, $+48\text{ B}$ wrap | $126$-bit Classical ECDLP | Ultra-compact classical mode |
+| **`IKEY-MCU-256`** | `IKEY-Sym` + `SIV` | $32\text{ B}$ key, $16\text{ B}$ tag | $128$-bit AEAD / PQ-Grover | $\le 320\text{ B}$ stack RAM; immune to lattice attacks |
+| **`IKEY-PQ-MAX`** | **`tan-keygen --pq` / `--pq-max`** | **$30,381\text{ B}$ pubkey, $+38,050\text{ B}$ wrap** | **Quad-Hybrid Cat-5 (`ECDLP` + `MLWE-1024` + `ULWE-1344` + `HQC-256`)** | **Defense-in-depth immunity against Shor & structured-lattice quantum algorithms (~3.6% overhead on 1 MiB keys)** |
+| **`IKEY-ULWE-1344`** | `tan-keygen --pq-lwe` | $21,576\text{ B}$ pubkey, $+21,688\text{ B}$ wrap | NIST Cat-5 Unstructured LWE + `ECDLP` | Zero ring/module algebra; immune to structured-lattice algorithms |
+| **`IKEY-CODE-HQC256`** | `tan-keygen --pq-code` | $7,277\text{ B}$ pubkey, $+14,498\text{ B}$ wrap | NIST Cat-5 Binary QCSD + `ECDLP` | Non-lattice code-based KEM via 113 $r=1$ unit-circle round trips |
+| **`IKEY-PQTAN-1024`** | `tan-keygen --pq-1024` | $1,608\text{ B}$ pubkey, $+1,976\text{ B}$ wrap | NIST Cat-5 (`MLWE-1024`, $k=4$) + `ECDLP` | Upgraded structured Module-LWE profile |
+| **`IKEY-PQTAN-768`** | `tan-keygen --pq-768` | $1,216\text{ B}$ pubkey, $+1,584\text{ B}$ wrap | NIST Cat-3 (`MLWE-768`, $k=3$) + `ECDLP` | Legacy compact structured-lattice hybrid |
+| **`IKEY-TAN-1M`** | `tan-keygen` (default) | $32\text{ B}$ pubkey, $+48\text{ B}$ wrap | $126$-bit Classical ECDLP | Ultra-compact classical mode |
 | **`IHASH-256` / `512`** | `IHASH` | $32\text{ B}$ / $64\text{ B}$ digest | $128$-bit / $192$-bit sponge bound | Deterministic keyless hash |
-| **`EMAC-WebAuth-30`** | `EMAC` | $205$-char Base32 ($128\text{ B}$) | $126$-bit Schnorr unforgeability | Update stored DB token `rjf := djt` on login; pre-hash weak passwords with `Argon2id` |
+| **`EMAC-PQ-30`** | `emac hash --pq` | $12,813$-char Base32 ($8,008\text{ B}$) | $128$-bit PQ Stateless Hash-Based | Zero ECC, zero lattices (FORS $k=24,a=7$ + 8-layer WOTS+ Hypertree) |
+| **`EMAC-WebAuth-30`** | `emac hash` | $205$-char Base32 ($128\text{ B}$) | $126$-bit Classical Schnorr | Compact classical mode; update DB token `rjf := djt` on login |
 
 > **Research & Production Notice:** `IKEY`, `IHASH`, `IKEY-PQTAN-768`, and `EMAC` are original cryptographic constructions accompanied by formal specifications and reductions in [`docs/`](docs/), but have not yet undergone independent third-party cryptanalysis. Review [`docs/SPEC-IKEY.md`](docs/SPEC-IKEY.md) §7 and [`docs/SPEC-EMAC.md`](docs/SPEC-EMAC.md) §5 for complete operational bounds and failure modes before deploying in high-assurance production systems.
 
@@ -225,13 +244,16 @@ DJT=$(./emac hash "correct-horse-battery-staple")
 ├── ikey.h / ikey.c      # 16-angle unit-circle algebra, combination lock, stream & SIV
 ├── ihash.h / ihash.c    # Keyless SHA-like sponge hash family (IHASH-256 / 512 / XOF)
 ├── ikey_tan.h / .c      # Projective Warped-Tangent ephemeral key encapsulation
-├── ikey_pq.h / .c       # Post-Quantum Hybrid KEM (--pq / --lattice: MLWE-768 + Tangent)
+├── ikey_lwe.h / .c      # Unstructured LWE-1344 KEM (FrodoKEM-1344 Cat-5, no rings)
+├── ikey_code.h / .c     # Unit-Circle Multi-Lap Code-Based KEM (HQC-256 Cat-5, non-lattice)
+├── ikey_pq.h / .c       # Crypto-Agile PQ Hybrid Suite (`IKPQ` headers, MLWE-1024, Quad-MAX)
 ├── ikey_util.h / .c     # Hex/Base64/Base64URL/Base32 codecs, CSPRNG & Auto-IV helpers
-├── emac.h / emac.c      # Epoch-keyed HMAC + Schnorr proof (Browser -> Backend auth)
+├── emac.h / .c          # Classical Epoch-keyed HMAC + Warped-Tangent Schnorr auth
+├── emac_pq.c            # Post-Quantum Hash-Based EMAC-PQ (FORS + WOTS+ Hypertree)
 ├── ikey_cli.c           # CLI toolkit (`./ikey`: enc/dec, gen-key/iv, kat, inspect, bench)
-├── emac_cli.c           # CLI utility (`./emac`)
-├── test_ikey.c          # 11-suite algebraic, statistical, PQ & codec test runner
-└── test_emac.c          # 6-suite EMAC registration, login & anti-spoof test runner
+├── emac_cli.c           # CLI utility (`./emac`: classical & `--pq` hash-based)
+├── test_ikey.c          # 15-suite algebraic, statistical, PQ & codec test runner
+└── test_emac.c          # 9-suite classical + PQ EMAC verification test runner
 ```
 
 ## License

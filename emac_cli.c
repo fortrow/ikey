@@ -22,10 +22,11 @@ static void print_usage(const char *prog)
     fprintf(stderr,
         "EMAC - Epoch-Based MAC (HMAC with Epoch Time as Key, 32-Bit Integer Engine)\n\n"
         "Usage:\n"
-        "  %s hash       <value>\n"
+        "  %s hash       [--pq] <value>\n"
         "  %s verify-reg <reg_hash> [--min <sec>] [--max <sec>] [--skew <sec>]\n"
         "  %s check      <earlier_hash> <later_hash> [options]\n\n"
-        "Check Options:\n"
+        "Options:\n"
+        "  --pq           Use Post-Quantum Hash-Based EMAC (zero ECC, zero lattices)\n"
         "  --min <sec>    Minimum active duration in seconds (default: 0)\n"
         "  --max <sec>    Maximum active duration in seconds (default: 30)\n"
         "  --skew <sec>   Allowed forward clock drift vs server clock (default: 5)\n"
@@ -41,17 +42,37 @@ int main(int argc, char **argv)
     }
 
     if (strcmp(argv[1], "hash") == 0) {
-        char token[EMAC_STR_BUF_SIZE];
-        if (argc != 3) {
+        int use_pq = 0;
+        const char *val = NULL;
+        if (argc == 4 && strcmp(argv[2], "--pq") == 0) {
+            use_pq = 1;
+            val = argv[3];
+        } else if (argc == 3) {
+            val = argv[2];
+        } else {
             print_usage(argv[0]);
             return 1;
         }
-        if (emac_hash((const uint8_t *)argv[2], strlen(argv[2]), token) != 0) {
-            fprintf(stderr, "Error: failed to generate EMAC token.\n");
-            return 1;
+        if (use_pq) {
+            char *pq_tok = (char *)malloc(EMAC_PQ_STR_BUF_SIZE);
+            if (!pq_tok) return 1;
+            if (emac_pq_hash((const uint8_t *)val, strlen(val), pq_tok) != 0) {
+                fprintf(stderr, "Error: failed to generate EMAC-PQ token.\n");
+                free(pq_tok);
+                return 1;
+            }
+            printf("%s\n", pq_tok);
+            free(pq_tok);
+            return 0;
+        } else {
+            char token[EMAC_STR_BUF_SIZE];
+            if (emac_hash((const uint8_t *)val, strlen(val), token) != 0) {
+                fprintf(stderr, "Error: failed to generate EMAC token.\n");
+                return 1;
+            }
+            printf("%s\n", token);
+            return 0;
         }
-        printf("%s\n", token);
-        return 0;
     } else if (strcmp(argv[1], "verify-reg") == 0) {
         const char *reg_tok;
         uint32_t min_sec  = 0u;
@@ -82,8 +103,13 @@ int main(int argc, char **argv)
         now = time(NULL);
         now_lo = (uint32_t)now;
         now_hi = (sizeof(now) > 4u) ? (uint32_t)((now >> 16) >> 16) : 0u;
-        status = emac_verify_fresh_at(reg_tok, min_sec, max_sec,
-                                      now_hi, now_lo, skew_sec, &active);
+        if (emac_is_pq_token(reg_tok)) {
+            status = emac_pq_verify_fresh_at(reg_tok, min_sec, max_sec,
+                                             now_hi, now_lo, skew_sec, &active);
+        } else {
+            status = emac_verify_fresh_at(reg_tok, min_sec, max_sec,
+                                          now_hi, now_lo, skew_sec, &active);
+        }
         if (status == EMAC_OK) {
             printf("VALID REGISTRATION (active: %u sec)\n", active);
             return 0;
@@ -98,7 +124,7 @@ int main(int argc, char **argv)
         uint32_t skew_sec  = EMAC_DEFAULT_SKEW;
         int delta_mode     = 0;
         uint32_t active_sec = 0u;
-        int i, status;
+        int i, status, is_pq1, is_pq2;
 
         if (argc < 4) {
             print_usage(argv[0]);
@@ -123,15 +149,24 @@ int main(int argc, char **argv)
             }
         }
 
+        is_pq1 = emac_is_pq_token(earlier);
+        is_pq2 = emac_is_pq_token(later);
+        if (is_pq1 != is_pq2) {
+            printf("%s\n", emac_strerror(EMAC_ERR_FORMAT));
+            return 1;
+        }
+
         if (delta_mode) {
-            status = emac_check_at(earlier, later, min_sec, max_sec,
-                                   0, 0u, 0u, 0u, &active_sec);
+            status = is_pq1
+                ? emac_pq_check_at(earlier, later, min_sec, max_sec, 0, 0u, 0u, 0u, &active_sec)
+                : emac_check_at(earlier, later, min_sec, max_sec, 0, 0u, 0u, 0u, &active_sec);
         } else {
             time_t now = time(NULL);
             uint32_t now_lo = (uint32_t)now;
             uint32_t now_hi = (sizeof(now) > 4u) ? (uint32_t)((now >> 16) >> 16) : 0u;
-            status = emac_check_at(earlier, later, min_sec, max_sec,
-                                   1, now_hi, now_lo, skew_sec, &active_sec);
+            status = is_pq1
+                ? emac_pq_check_at(earlier, later, min_sec, max_sec, 1, now_hi, now_lo, skew_sec, &active_sec)
+                : emac_check_at(earlier, later, min_sec, max_sec, 1, now_hi, now_lo, skew_sec, &active_sec);
         }
 
         if (status == EMAC_OK) {

@@ -803,6 +803,298 @@ static void test_codecs_csprng_and_auto_iv(void)
     printf("        PASS: All 4 codecs (0..130B), CSPRNG key/IV gen & Auto-IV verified.\n");
 }
 
+/*
+ * 12. Test Crypto-Agile Module-LWE-1024 (k=4, NIST Cat-5) Hybrid KEM
+ */
+static void test_pq_mlwe1024_agile(void)
+{
+    const uint8_t seed[]   = "MLWE-1024-Cat5-Seed-2026";
+    const uint8_t ephem[]  = "MLWE-1024-Ephem-Nonce-01";
+    const uint8_t msg[64]  = "NIST Category-5 Module-LWE-1024 (k=4) + Warped-Tangent key wrap!";
+    size_t sk_cap = ikey_pq_privkey_size(IKEY_PQ_PROFILE_MLWE1024);
+    size_t pk_cap = ikey_pq_pubkey_size(IKEY_PQ_PROFILE_MLWE1024);
+    size_t ov     = ikey_pq_seal_overhead(IKEY_PQ_PROFILE_MLWE1024);
+    size_t sk_len = 0u, pk_len = 0u, seal_len = 0u, dec_len = 0u;
+    uint8_t *sk = (uint8_t *)malloc(sk_cap);
+    uint8_t *pk = (uint8_t *)malloc(pk_cap);
+    uint8_t *sealed = (uint8_t *)malloc(sizeof(msg) + ov);
+    uint8_t out[64];
+
+    printf("[12/15] Testing Crypto-Agile IKEY-PQTAN-1024 (k=4, NIST Cat-5)...\n");
+    CHECK(sk && pk && sealed, "Allocate MLWE-1024 buffers");
+    if (!sk || !pk || !sealed) { free(sk); free(pk); free(sealed); return; }
+
+    CHECK(ikey_pq_keygen_ex(IKEY_PQ_PROFILE_MLWE1024, seed, sizeof(seed) - 1u,
+                            sk, sk_cap, &sk_len, pk, pk_cap, &pk_len) == 0,
+          "MLWE-1024 keygen_ex failed");
+    CHECK(ikey_pq_detect_profile(pk, pk_len) == IKEY_PQ_PROFILE_MLWE1024,
+          "MLWE-1024 pubkey header detection failed");
+    CHECK(ikey_pq_seal_ex(pk, pk_len, ephem, sizeof(ephem) - 1u,
+                          msg, sizeof(msg), sealed, sizeof(msg) + ov, &seal_len) == 0,
+          "MLWE-1024 seal_ex failed");
+    CHECK(ikey_pq_open_ex(sk, sk_len, pk, pk_len, sealed, seal_len,
+                          out, sizeof(out), &dec_len) == 0 &&
+          dec_len == sizeof(msg) && memcmp(msg, out, sizeof(msg)) == 0,
+          "MLWE-1024 open_ex round-trip failed");
+
+    /* Tamper inside MLWE-1024 ciphertext -> FO implicit rejection */
+    sealed[IKEY_PQ_HDR_BYTES + 32u + 500u] ^= 0x08u;
+    CHECK(ikey_pq_open_ex(sk, sk_len, pk, pk_len, sealed, seal_len,
+                          out, sizeof(out), &dec_len) == -1,
+          "Tampered MLWE-1024 ciphertext must be rejected");
+
+    printf("        PASS: IKEY-PQTAN-1024 (k=4, pk=%u B, +ov=%u B) & FO tamper verified.\n",
+           (unsigned)pk_len, (unsigned)ov);
+    free(sk); free(pk); free(sealed);
+}
+
+/*
+ * 13. Test Unstructured LWE-1344 (FrodoKEM-1344 / Cat-5, Immune to Paper 1)
+ */
+static void test_pq_unstructured_lwe1344(void)
+{
+    const uint8_t seed[]  = "Unstructured-LWE-1344-Immune-Seed-2026";
+    const uint8_t ephem[] = "Unstructured-LWE-1344-Ephem-01";
+    const uint8_t mu[32]  = "32-byte-unstructured-LWE-secret!";
+    const uint8_t msg[64] = "Protected by Unstructured LWE-1344 (n=1344, q=2^16, no rings)!";
+    uint8_t *lwe_sk = (uint8_t *)malloc(IKEY_LWE_PRIVKEY_BYTES);
+    uint8_t *lwe_pk = (uint8_t *)malloc(IKEY_LWE_PUBKEY_BYTES);
+    uint8_t *lwe_ct = (uint8_t *)malloc(IKEY_LWE_CT_BYTES);
+    uint8_t ss_enc[32], ss_dec[32], ss_bad[32];
+
+    size_t sk_cap = ikey_pq_privkey_size(IKEY_PQ_PROFILE_ULWE1344);
+    size_t pk_cap = ikey_pq_pubkey_size(IKEY_PQ_PROFILE_ULWE1344);
+    size_t ov     = ikey_pq_seal_overhead(IKEY_PQ_PROFILE_ULWE1344);
+    size_t sk_len = 0u, pk_len = 0u, seal_len = 0u, dec_len = 0u;
+    uint8_t *sk = (uint8_t *)malloc(sk_cap);
+    uint8_t *pk = (uint8_t *)malloc(pk_cap);
+    uint8_t *sealed = (uint8_t *)malloc(sizeof(msg) + ov);
+    uint8_t out[64];
+
+    printf("[13/15] Testing Unstructured LWE-1344 (FrodoKEM-1344 Cat-5, Paper-1 Immune)...\n");
+    CHECK(lwe_sk && lwe_pk && lwe_ct && sk && pk && sealed, "Allocate ULWE-1344 buffers");
+    if (!lwe_sk || !lwe_pk || !lwe_ct || !sk || !pk || !sealed) {
+        free(lwe_sk); free(lwe_pk); free(lwe_ct); free(sk); free(pk); free(sealed);
+        return;
+    }
+
+    /* Standalone Unstructured LWE-1344 KEM round-trip & FO implicit rejection */
+    CHECK(ikey_lwe_keygen_from_seed(seed, sizeof(seed) - 1u, lwe_sk, lwe_pk) == 0,
+          "Standalone ULWE-1344 keygen failed");
+    CHECK(ikey_lwe_encap(lwe_pk, mu, lwe_ct, ss_enc) == 0,
+          "Standalone ULWE-1344 encap failed");
+    CHECK(ikey_lwe_decap(lwe_sk, lwe_ct, ss_dec) == 0 &&
+          memcmp(ss_enc, ss_dec, 32u) == 0,
+          "Standalone ULWE-1344 decap shared secret mismatch");
+
+    lwe_ct[1024u] ^= 0x01u;
+    CHECK(ikey_lwe_decap(lwe_sk, lwe_ct, ss_bad) == 0 &&
+          memcmp(ss_enc, ss_bad, 32u) != 0,
+          "Tampered ULWE-1344 ciphertext must produce FO implicit-rejection secret");
+
+    /* Crypto-Agile Hybrid Warped-Tangent + Unstructured LWE-1344 */
+    CHECK(ikey_pq_keygen_ex(IKEY_PQ_PROFILE_ULWE1344, seed, sizeof(seed) - 1u,
+                            sk, sk_cap, &sk_len, pk, pk_cap, &pk_len) == 0,
+          "Hybrid ULWE-1344 keygen_ex failed");
+    CHECK(ikey_pq_seal_ex(pk, pk_len, ephem, sizeof(ephem) - 1u,
+                          msg, sizeof(msg), sealed, sizeof(msg) + ov, &seal_len) == 0,
+          "Hybrid ULWE-1344 seal_ex failed");
+    CHECK(ikey_pq_open_ex(sk, sk_len, pk, pk_len, sealed, seal_len,
+                          out, sizeof(out), &dec_len) == 0 &&
+          dec_len == sizeof(msg) && memcmp(msg, out, sizeof(msg)) == 0,
+          "Hybrid ULWE-1344 open_ex round-trip failed");
+
+    sealed[IKEY_PQ_HDR_BYTES + 32u + 4096u] ^= 0x20u;
+    CHECK(ikey_pq_open_ex(sk, sk_len, pk, pk_len, sealed, seal_len,
+                          out, sizeof(out), &dec_len) == -1,
+          "Tampered Hybrid ULWE-1344 envelope must be rejected");
+
+    printf("        PASS: Unstructured LWE-1344 (pk=%u B, +ov=%u B) & FO implicit-rej verified.\n",
+           (unsigned)pk_len, (unsigned)ov);
+    free(lwe_sk); free(lwe_pk); free(lwe_ct);
+    free(sk); free(pk); free(sealed);
+}
+
+/*
+ * 14. Test Unit-Circle Multi-Lap Code-Based KEM (HQC-256 / Cat-5, Non-Lattice)
+ */
+static void test_pq_unit_circle_code_hqc256(void)
+{
+    const uint8_t seed[]   = "Unit-Circle-Multi-Lap-Code-HQC256-Seed";
+    const uint8_t ephem[]  = "Unit-Circle-HQC256-Ephem-01";
+    const uint8_t msg32[32] = "RS[90,32,59]+5xRM(1,7) ECC Test!";
+    const uint8_t salt32[32] = "HQC256-Salt-Value-0123456789abcd";
+    const uint8_t payload[64] = "Non-lattice Code-Based HQC-256 driven by r=1 unit-circle laps!!";
+
+    /* A. Verify Unit-Circle multi-lap 2*pi round trips preserve exact r = 1 */
+    uint8_t expanded[IKEY_CODE_VEC_BYTES];
+    uint32_t laps = 0u;
+    ikey_uc_point_t final_rotor;
+
+    /* B. Verify concatenated RS[90,32,59] + 5x RM(1,7) error correction */
+    uint32_t *cw = (uint32_t *)malloc(IKEY_CODE_WORDS * sizeof(uint32_t));
+    uint8_t decoded_msg[32];
+
+    /* C. Standalone HQC-256 + Hybrid Crypto-Agile Code-256 */
+    uint8_t *c_sk = (uint8_t *)malloc(IKEY_CODE_PRIVKEY_BYTES);
+    uint8_t *c_pk = (uint8_t *)malloc(IKEY_CODE_PUBKEY_BYTES);
+    uint8_t *c_ct = (uint8_t *)malloc(IKEY_CODE_CT_BYTES);
+    uint8_t ss_enc[32], ss_dec[32], ss_bad[32];
+
+    size_t sk_cap = ikey_pq_privkey_size(IKEY_PQ_PROFILE_CODE256);
+    size_t pk_cap = ikey_pq_pubkey_size(IKEY_PQ_PROFILE_CODE256);
+    size_t ov     = ikey_pq_seal_overhead(IKEY_PQ_PROFILE_CODE256);
+    size_t sk_len = 0u, pk_len = 0u, seal_len = 0u, dec_len = 0u;
+    uint8_t *sk = (uint8_t *)malloc(sk_cap);
+    uint8_t *pk = (uint8_t *)malloc(pk_cap);
+    uint8_t *sealed = (uint8_t *)malloc(sizeof(payload) + ov);
+    uint8_t out[64];
+    uint32_t i;
+
+    printf("[14/15] Testing Unit-Circle Multi-Lap Code-Based KEM (HQC-256, Non-Lattice)...\n");
+    CHECK(cw && c_sk && c_pk && c_ct && sk && pk && sealed, "Allocate Code-HQC256 buffers");
+    if (!cw || !c_sk || !c_pk || !c_ct || !sk || !pk || !sealed) {
+        free(cw); free(c_sk); free(c_pk); free(c_ct); free(sk); free(pk); free(sealed);
+        return;
+    }
+
+    ikey_uc_lap_expand((const uint8_t *)"TEST-LAPS", 9u,
+                       seed, sizeof(seed) - 1u,
+                       expanded, sizeof(expanded), &laps, &final_rotor);
+    CHECK(laps == 113u, "7,205-byte HQC-256 ring requires exactly 113 full 2*pi round trips");
+    CHECK(ikey_uc_verify_radius_one(final_rotor) == 1,
+          "Rotor must preserve exact X^2 + Y^2 == 1 after 113 full 2*pi round trips");
+
+    /* ECC Torture Test: completely invert 29 entire RS symbols (29 * 640 = 18,560 flipped bits!) */
+    ikey_code_ecc_encode(cw, msg32);
+    for (i = 0u; i < IKEY_CODE_RS_T; ++i) {
+        uint32_t sym = (i * 3u) % IKEY_CODE_RS_N;
+        uint32_t w;
+        for (w = 0u; w < 20u; ++w) {
+            cw[sym * 20u + w] ^= 0xFFFFFFFFu;
+        }
+    }
+    ikey_code_ecc_decode(decoded_msg, cw);
+    CHECK(memcmp(msg32, decoded_msg, 32u) == 0,
+          "RS[90,32,59]+5xRM(1,7) must recover 32B message after 29 full symbol inversions");
+
+    /* Standalone HQC-256 KEM round-trip & FO implicit rejection */
+    CHECK(ikey_code_keygen_from_seed(seed, sizeof(seed) - 1u, c_sk, c_pk) == 0,
+          "Standalone HQC-256 keygen failed");
+    CHECK(ikey_code_encap(c_pk, msg32, salt32, c_ct, ss_enc) == 0,
+          "Standalone HQC-256 encap failed");
+    CHECK(ikey_code_decap(c_sk, c_ct, ss_dec) == 0 &&
+          memcmp(ss_enc, ss_dec, 32u) == 0,
+          "Standalone HQC-256 decap shared secret mismatch");
+
+    c_ct[5000u] ^= 0x04u;
+    CHECK(ikey_code_decap(c_sk, c_ct, ss_bad) == 0 &&
+          memcmp(ss_enc, ss_bad, 32u) != 0,
+          "Tampered HQC-256 ciphertext must produce FO implicit-rejection secret");
+
+    /* Crypto-Agile Hybrid Warped-Tangent + Unit-Circle HQC-256 */
+    CHECK(ikey_pq_keygen_ex(IKEY_PQ_PROFILE_CODE256, seed, sizeof(seed) - 1u,
+                            sk, sk_cap, &sk_len, pk, pk_cap, &pk_len) == 0,
+          "Hybrid Code-HQC256 keygen_ex failed");
+    CHECK(ikey_pq_seal_ex(pk, pk_len, ephem, sizeof(ephem) - 1u,
+                          payload, sizeof(payload), sealed, sizeof(payload) + ov, &seal_len) == 0,
+          "Hybrid Code-HQC256 seal_ex failed");
+    CHECK(ikey_pq_open_ex(sk, sk_len, pk, pk_len, sealed, seal_len,
+                          out, sizeof(out), &dec_len) == 0 &&
+          dec_len == sizeof(payload) && memcmp(payload, out, sizeof(payload)) == 0,
+          "Hybrid Code-HQC256 open_ex round-trip failed");
+
+    sealed[IKEY_PQ_HDR_BYTES + 32u + 8000u] ^= 0x10u;
+    CHECK(ikey_pq_open_ex(sk, sk_len, pk, pk_len, sealed, seal_len,
+                          out, sizeof(out), &dec_len) == -1,
+          "Tampered Hybrid Code-HQC256 envelope must be rejected");
+
+    printf("        PASS: Unit-Circle HQC-256 (%u laps, r=1 exact, 29-sym ECC, pk=%u B, +ov=%u B).\n",
+           laps, (unsigned)pk_len, (unsigned)ov);
+    free(cw); free(c_sk); free(c_pk); free(c_ct);
+    free(sk); free(pk); free(sealed);
+}
+
+/*
+ * 15. Test Quad-Hybrid MAX (Tangent + MLWE-1024 + ULWE-1344 + Code-HQC-256) on 1 MiB Key
+ */
+static void test_pq_quad_hybrid_max_1mb(void)
+{
+    const size_t MB_LEN = 1048576u;
+    const uint8_t seed[]  = "Quad-Hybrid-MAX-Defense-In-Depth-Seed-2026";
+    const uint8_t ephem[] = "Quad-Hybrid-MAX-Ephem-1MB-Nonce";
+    size_t sk_cap = ikey_pq_privkey_size(IKEY_PQ_PROFILE_QUAD_MAX);
+    size_t pk_cap = ikey_pq_pubkey_size(IKEY_PQ_PROFILE_QUAD_MAX);
+    size_t ov     = ikey_pq_seal_overhead(IKEY_PQ_PROFILE_QUAD_MAX);
+    size_t sk_len = 0u, pk_len = 0u, seal_len = 0u, dec_len = 0u;
+    uint8_t *sk = (uint8_t *)malloc(sk_cap);
+    uint8_t *pk = (uint8_t *)malloc(pk_cap);
+    uint8_t *orig_1mb   = (uint8_t *)malloc(MB_LEN);
+    uint8_t *sealed_1mb = (uint8_t *)malloc(MB_LEN + ov);
+    uint8_t *opened_1mb = (uint8_t *)malloc(MB_LEN);
+    size_t i, off_mlwe, off_ulwe, off_code;
+
+    printf("[15/15] Testing Quad-Hybrid MAX (Tangent+MLWE1024+ULWE1344+HQC256) 1 MiB Wrap...\n");
+    CHECK(sk && pk && orig_1mb && sealed_1mb && opened_1mb, "Allocate Quad-Hybrid 1 MiB buffers");
+    if (!sk || !pk || !orig_1mb || !sealed_1mb || !opened_1mb) {
+        free(sk); free(pk); free(orig_1mb); free(sealed_1mb); free(opened_1mb);
+        return;
+    }
+
+    for (i = 0u; i < MB_LEN; ++i) {
+        orig_1mb[i] = (uint8_t)((i * 211u + (i >> 7) * 53u + 0xA5u) & 0xFFu);
+    }
+
+    CHECK(ikey_pq_keygen_ex(IKEY_PQ_PROFILE_QUAD_MAX, seed, sizeof(seed) - 1u,
+                            sk, sk_cap, &sk_len, pk, pk_cap, &pk_len) == 0,
+          "Quad-MAX keygen_ex failed");
+    CHECK(ikey_pq_detect_profile(pk, pk_len) == IKEY_PQ_PROFILE_QUAD_MAX,
+          "Quad-MAX pubkey profile auto-detection failed");
+    CHECK(ikey_pq_seal_ex(pk, pk_len, ephem, sizeof(ephem) - 1u,
+                          orig_1mb, MB_LEN, sealed_1mb, MB_LEN + ov, &seal_len) == 0,
+          "Quad-MAX 1 MiB seal_ex failed");
+    CHECK(ikey_pq_open_ex(sk, sk_len, pk, pk_len, sealed_1mb, seal_len,
+                          opened_1mb, MB_LEN, &dec_len) == 0 &&
+          dec_len == MB_LEN && memcmp(orig_1mb, opened_1mb, MB_LEN) == 0,
+          "Quad-MAX 1 MiB open_ex round-trip mismatch");
+
+    /* Tamper test across EVERY component of the Quad-Hybrid envelope */
+    off_mlwe = IKEY_PQ_HDR_BYTES + IKEY_TAN_PUBKEY_BYTES;
+    off_ulwe = off_mlwe + IKEY_PQ_MLWE1024_CT_BYTES;
+    off_code = off_ulwe + IKEY_LWE_CT_BYTES;
+
+    /* 1. Tamper MLWE-1024 ct */
+    sealed_1mb[off_mlwe + 100u] ^= 0x02u;
+    CHECK(ikey_pq_open_ex(sk, sk_len, pk, pk_len, sealed_1mb, seal_len,
+                          opened_1mb, MB_LEN, &dec_len) == -1,
+          "Quad-MAX must reject tampered MLWE-1024 ciphertext");
+    sealed_1mb[off_mlwe + 100u] ^= 0x02u;
+
+    /* 2. Tamper Unstructured LWE-1344 ct */
+    sealed_1mb[off_ulwe + 500u] ^= 0x04u;
+    CHECK(ikey_pq_open_ex(sk, sk_len, pk, pk_len, sealed_1mb, seal_len,
+                          opened_1mb, MB_LEN, &dec_len) == -1,
+          "Quad-MAX must reject tampered ULWE-1344 ciphertext");
+    sealed_1mb[off_ulwe + 500u] ^= 0x04u;
+
+    /* 3. Tamper Unit-Circle Code-HQC-256 ct */
+    sealed_1mb[off_code + 1000u] ^= 0x08u;
+    CHECK(ikey_pq_open_ex(sk, sk_len, pk, pk_len, sealed_1mb, seal_len,
+                          opened_1mb, MB_LEN, &dec_len) == -1,
+          "Quad-MAX must reject tampered Code-HQC-256 ciphertext");
+    sealed_1mb[off_code + 1000u] ^= 0x08u;
+
+    /* 4. Tamper wrapped 1 MiB body */
+    sealed_1mb[seal_len - 10u] ^= 0x01u;
+    CHECK(ikey_pq_open_ex(sk, sk_len, pk, pk_len, sealed_1mb, seal_len,
+                          opened_1mb, MB_LEN, &dec_len) == -1,
+          "Quad-MAX must reject tampered wrapped 1 MiB body");
+
+    printf("        PASS: Quad-Hybrid MAX 1 MiB wrap (pk=%u B, +ov=%u B) & all 4 tamper checks!\n",
+           (unsigned)pk_len, (unsigned)ov);
+    free(sk); free(pk); free(orig_1mb); free(sealed_1mb); free(opened_1mb);
+}
+
 int main(void)
 {
     printf("========================================================================\n");
@@ -820,10 +1112,14 @@ int main(void)
     test_ihash_sponge();
     test_pq_hybrid_1mb_kem();
     test_codecs_csprng_and_auto_iv();
+    test_pq_mlwe1024_agile();
+    test_pq_unstructured_lwe1344();
+    test_pq_unit_circle_code_hqc256();
+    test_pq_quad_hybrid_max_1mb();
 
     printf("========================================================================\n");
     if (g_failures == 0) {
-        printf(" ALL 11 SUITES PASSED (0 failures, 100%% 32-bit int math, 0 float ops)\n");
+        printf(" ALL 15 SUITES PASSED (0 failures, 100%% 32-bit int math, 0 float ops)\n");
         printf("========================================================================\n");
         return 0;
     } else {

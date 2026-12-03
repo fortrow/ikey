@@ -90,6 +90,14 @@ Given value $v \in \{0,1\}^{8*}$, current epoch $T = (t_{\text{hi}}, t_{\text{lo
    * Let $\text{age} = \max(0, t_{\text{now}} - t_2)$. Reject if $\text{age} < \Delta_{\min}$ ($\perp_{\text{UNDER}}$) or $\text{age} > \Delta_{\max}$ ($\perp_{\text{OVER}}$).
    * Return $\mathsf{VALID}(\text{age})$.
 
+### 2.6 Post-Quantum Hash-Based Mode (`EMAC-PQ`, `emac_pq.c`)
+
+To eliminate vulnerability to Shor's algorithm on $\mathcal{E}(\mathbb{F}_{2^{255}-19})$ while remaining $100\%$ outside all lattice assumptions, `EMAC-PQ` replaces the Warped-Tangent Schnorr proof with a stateless **SLH-DSA / SPHINCS+-style hash-based signature** constructed exclusively from `IHASH-256` and `IHASH-512`:
+
+* **Parameters:** Node width $n_h = 16\text{ B}$ ($128$-bit PQ target-collision security via tweakable hashing $T_h(\mathsf{PK.seed}, \mathsf{ADRS}, x)$), **FORS** ($k = 24$ trees of height $a = 7$, $128$ leaves/tree, $168$-bit digest), and an **$8$-layer WOTS+ Merkle Hypertree** ($D = 8, h = 3$, total height $H = 24 \implies 16,777,216$ independent FORS instances; Winternitz $w = 16$, $\text{len} = 35$).
+* **Deterministic Key Anchor:** Compresses `value` via $64$-round iterated `IHASH-512` into $(\mathsf{SK.seed}, \mathsf{PK.seed})$ and derives $\mathsf{PK.root}$ as the top-layer Merkle root (`layer = 7, tree_idx = 0`).
+* **Epoch-Keyed Challenge & Blinding:** Computes the $32$-bit Epoch Collision Ring and the $24$-byte randomized challenge (`168`-bit FORS digest $\parallel$ `24`-bit Hypertree leaf index) using `IHMAC-Epoch-512` keyed by $T = (t_{\text{hi}}, t_{\text{lo}}, q)$, blinds the $7,992$-byte body with `IKEY-Sym`, and Base32-encodes the $8,008$-byte token into $12,813$ lowercase characters (auto-detected by `emac_is_pq_token`).
+
 ---
 
 ## 3. Security Model: Information-Theoretic vs. Computational Bounds

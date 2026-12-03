@@ -136,6 +136,59 @@ int emac_check(const char *earlier_token,
                uint32_t max_active_sec,
                uint32_t *active_sec_out);
 
+/* ========================================================================= */
+/* Post-Quantum Hash-Based EMAC (`EMAC-PQ` — Zero Elliptic Curves, Zero      */
+/* Lattices; Stateless SLH-DSA-Style FORS + WOTS+ Hypertree over IHASH)      */
+/* ========================================================================= */
+
+#define EMAC_PQ_RAW_BYTES     8008u   /* 16B salt + 7992B blinded hash-based proof */
+#define EMAC_PQ_STR_LEN       12813u  /* ceil(8008 * 8 / 5) Base32 chars           */
+#define EMAC_PQ_STR_BUF_SIZE  12816u  /* Includes NUL terminator + alignment       */
+
+/* Returns 1 if `token_str` has EMAC-PQ length (12,813 chars), else 0 */
+int emac_is_pq_token(const char *token_str);
+
+/* Deterministic / Testable Post-Quantum Hash-Based EMAC generation */
+void emac_pq_hash_at(const uint8_t *value, size_t value_len,
+                     uint32_t epoch_hi, uint32_t epoch_lo, uint32_t sub_seq,
+                     const uint8_t rand_salt[16],
+                     char out_token[EMAC_PQ_STR_BUF_SIZE]);
+
+/* Live OS-clock Post-Quantum Hash-Based EMAC generation */
+int emac_pq_hash(const uint8_t *value, size_t value_len,
+                 char out_token[EMAC_PQ_STR_BUF_SIZE]);
+
+/* Validate a newly received EMAC-PQ registration token */
+int emac_pq_verify_fresh_at(const char *reg_token,
+                            uint32_t min_active_sec,
+                            uint32_t max_active_sec,
+                            uint32_t now_epoch_hi,
+                            uint32_t now_epoch_lo,
+                            uint32_t max_skew_sec,
+                            uint32_t *active_sec_out);
+
+int emac_pq_verify_fresh(const char *reg_token,
+                         uint32_t min_active_sec,
+                         uint32_t max_active_sec,
+                         uint32_t *active_sec_out);
+
+/* Directed forward-in-time EMAC-PQ validation (`check(rjf, djt)`) */
+int emac_pq_check_at(const char *earlier_token,
+                     const char *later_token,
+                     uint32_t min_active_sec,
+                     uint32_t max_active_sec,
+                     int check_server_clock,
+                     uint32_t now_epoch_hi,
+                     uint32_t now_epoch_lo,
+                     uint32_t max_skew_sec,
+                     uint32_t *active_sec_out);
+
+int emac_pq_check(const char *earlier_token,
+                  const char *later_token,
+                  uint32_t min_active_sec,
+                  uint32_t max_active_sec,
+                  uint32_t *active_sec_out);
+
 #ifdef __cplusplus
 }
 #endif
